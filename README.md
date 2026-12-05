@@ -27,14 +27,17 @@ OmniTree shows what is using space on a drive, as a sortable folder tree and an 
 
 ## Features
 
-- **Folder tree and treemap.** Every folder is sorted largest first, with its share of the drive, allocated size, logical size and file count. The treemap uses the same colours as the file-type panel; click to select, double-click to zoom in, right-click to zoom out.
+- **Folder tree and treemap.** Every folder is sorted largest first, with its share of the drive, allocated size, logical size and file count. Click a column header to sort by name, size or file count. The treemap uses the same colours as the file-type panel; click to select, double-click to zoom in, right-click to zoom out, or click any folder in the breadcrumb above it.
+- **Cleanup suggestions.** After each scan, OmniTree groups data that's usually safe to remove: package and build caches (`node_modules`, `npm-cache`, Rust `target`, Python and Gradle caches), browser and app caches, temp folders, crash dumps, large logs and installers left in Downloads. Each category shows its total and says whether to delete it here or through Windows / macOS (Recycle Bin, old Windows installations, page and swap files).
+- **Largest files.** One list of the 1,000 biggest files anywhere in the scan, whatever folder they're in.
 - **True on-disk size.** Switch between *allocated* size (clusters actually used, so compressed, sparse and cloud-only files show their real cost) and *logical* size. Hardlinked files are counted once.
 - **Any attached drive.** Internal disks, USB hard drives and SSDs, SD cards and network shares are listed with their name, type, file system and capacity. Drives plugged in while OmniTree is open appear automatically.
 - **One file system per scan.** Scanning `/` on macOS or Linux doesn't wander into external drives, network mounts or `/proc`.
 - **Instant search** across millions of files by name or extension (`node_modules`, `.vhdx`, `.mp4`), with each match's location shown.
 - **File-type breakdown.** See which extensions use the most space and highlight them in the treemap.
 - **Safe cleanup.** Move files or folders to the Recycle Bin / Trash after a confirmation prompt. Totals update in place without a rescan.
-- **CSV export** of the current folder.
+- **CSV export** of what you're looking at: the treemap's current folder, search results, the largest files or a cleanup category.
+- **Keyboard friendly.** Arrow keys, Home/End and Page Up/Down move through the table; Left/Right collapse and expand folders; Enter focuses the treemap on the selection.
 - **Automatic updates** from GitHub Releases, with SHA-256 verification. Nothing is installed until you click *Update now*.
 
 ## Download
@@ -74,25 +77,30 @@ OmniTree builds and runs on Linux using the portable scanner, but it isn't packa
 
 ## Usage
 
-Pick a drive from the drop-down (or click **Browse...** for a single folder) and click **Scan Now**.
+Pick a drive from the drop-down (or click **Scan folder…** for a single folder) and click **Scan**. You can also pass a folder on the command line, for example `omnitree D:\Projects`, to scan it at startup.
+
+Switch between **Folders**, **Largest files** and **Cleanup** with the tabs under the toolbar.
 
 | Action | How |
 | --- | --- |
-| Expand or collapse a folder | Click it in the tree |
-| Zoom the treemap into a folder | Double-click it in the tree or the treemap |
-| Zoom the treemap out | Right-click the treemap, press <kbd>Backspace</kbd>, or use **⬆ Up One Level** |
-| Find an item in the tree | Click it in the treemap |
-| Open, reveal, copy path, move to Trash | Right-click an item in the tree |
+| Expand or collapse a folder | Click the arrow next to it, or <kbd>→</kbd> / <kbd>←</kbd> |
+| Move through the table | <kbd>↑</kbd> <kbd>↓</kbd>, <kbd>Page Up</kbd> <kbd>Page Down</kbd>, <kbd>Home</kbd> <kbd>End</kbd> |
+| Sort | Click a column header (click again to reverse) |
+| Zoom the treemap into a folder | Double-click it in the tree or the treemap, or press <kbd>Enter</kbd> |
+| Zoom the treemap out | Right-click the treemap, press <kbd>Backspace</kbd>, use **⬆**, or click a folder in the breadcrumb |
+| Find an item in the tree | Click it in the treemap, or double-click it in search results, Largest files or Cleanup |
+| Open, reveal, copy path, move to Trash | Right-click an item, or use the buttons under the table |
 | Move the selection to the Trash | <kbd>Delete</kbd> (asks for confirmation) |
-| Search | <kbd>Ctrl</kbd>+<kbd>F</kbd> (<kbd>⌘</kbd>+<kbd>F</kbd> on macOS) |
-| Rescan | <kbd>F5</kbd> or **🔄 Rescan** |
+| Switch views | <kbd>Ctrl</kbd>+<kbd>1</kbd> Folders, <kbd>Ctrl</kbd>+<kbd>2</kbd> Largest files, <kbd>Ctrl</kbd>+<kbd>3</kbd> Cleanup (<kbd>⌘</kbd> on macOS) |
+| Search | <kbd>Ctrl</kbd>+<kbd>F</kbd> (<kbd>⌘</kbd>+<kbd>F</kbd> on macOS); <kbd>Esc</kbd> clears it |
+| Rescan | <kbd>F5</kbd> or **Rescan** |
 | Check for updates | **ℹ** button in the toolbar |
 
 ## Privacy
 
 OmniTree has no telemetry, analytics or accounts. Scan results never leave your computer.
 
-The only network traffic is the update check. At startup (and whenever you click *Check for updates*), OmniTree sends one unauthenticated request to `api.github.com` to read the latest release. If you choose to update, it downloads the release file from `github.com`. To turn off the startup check, set the environment variable `OMNITREE_NO_UPDATE_CHECK=1`.
+The only network traffic is the update check. At startup (and whenever you click *Check for updates*), OmniTree downloads a small `update.json` file from the project's GitHub Releases. It doesn't use the GitHub API, so it isn't affected by the API's hourly limit for anonymous users. If you choose to update, it downloads the release file from `github.com` and checks it against the SHA-256 in `update.json`. To turn off the startup check, set the environment variable `OMNITREE_NO_UPDATE_CHECK=1`.
 
 ## How it works
 
@@ -115,7 +123,6 @@ cargo build --release
 The binary is at `target/release/omnitree` (`omnitree.exe` on Windows).
 
 - Release builds on Windows embed a manifest that requests administrator rights. Debug builds (`cargo run`) don't, so they use the portable scanner unless you start them from an elevated terminal.
-- Linux needs the usual system libraries for egui/winit (X11 or Wayland and an OpenGL driver).
 - Local builds report the `dev` update channel and don't check for updates at startup.
 
 Run the tests with:
@@ -131,6 +138,8 @@ src/
   main.rs            entry point, window setup
   app.rs             UI: toolbar, tree table, treemap panel, dialogs
   arena.rs           flat file tree, size roll-up, search, in-place deletes
+  insights.rs        cleanup suggestions and the largest-files list
+  widgets.rs         text fitting and number formatting for the UI
   treemap.rs         squarified treemap layout
   volumes.rs         drive list, drive type detection, hot-plug watcher
   updater.rs         GitHub Releases update check, download, verify, install

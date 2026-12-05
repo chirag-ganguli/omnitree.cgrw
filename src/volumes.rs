@@ -29,17 +29,6 @@ impl VolumeKind {
             VolumeKind::Other => "Other",
         }
     }
-
-    pub fn icon(self) -> &'static str {
-        match self {
-            VolumeKind::Internal => "🖴",
-            VolumeKind::External | VolumeKind::Removable => "🔌",
-            VolumeKind::Network => "🌐",
-            VolumeKind::Optical => "💿",
-            VolumeKind::Home => "🏠",
-            VolumeKind::Other => "📁",
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -54,7 +43,7 @@ pub struct VolumeInfo {
 }
 
 impl VolumeInfo {
-    /// One-line description for the drive picker, e.g. `🔌 E:\  Samsung T7 · External · exFAT · 931.51 GB`.
+    /// One-line description for the drive picker, e.g. `E:\  Samsung T7  ·  External · exFAT · 931.51 GB`.
     pub fn display(&self) -> String {
         let mut parts = vec![self.kind.label().to_string()];
         if !self.fs_type.is_empty() {
@@ -69,8 +58,7 @@ impl VolumeInfo {
             format!("  {}", self.name)
         };
         format!(
-            "{} {}{}  ·  {}",
-            self.kind.icon(),
+            "{}{}  ·  {}",
             self.path.display(),
             name,
             parts.join(" · ")

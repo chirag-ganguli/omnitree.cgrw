@@ -1,16 +1,24 @@
 //! Self-update from GitHub Releases.
 //!
-//! * Tagged builds (`OMNITREE_CHANNEL=stable`, set by CI for `v*` tags) compare their
-//!   version against the newest non-prerelease release.
-//! * Rolling builds from `main` (`OMNITREE_CHANNEL=nightly`) compare their commit
-//!   against the commit of the `nightly` release.
-//! * Local builds (`dev`) behave like stable but never nag on startup.
+//! The updater never calls the GitHub REST API. Unauthenticated API calls are limited to
+//! 60 per hour per public IP, and ISPs that put many customers behind one shared IP
+//! (carrier-grade NAT, common on mobile and fibre networks) exhaust that quickly.
+//! Instead, CI publishes a small `update.json` manifest as a release asset, and the app
+//! downloads it like any other release file:
 //!
-//! Every download is checked against the `<asset>.sha256` file published next to it.
+//! * Tagged builds (`OMNITREE_CHANNEL=stable`, set by CI for `v*` tags) and local `dev`
+//!   builds read `releases/latest/download/update.json` (newest non-prerelease) and
+//!   compare versions.
+//! * Rolling builds from `main` (`OMNITREE_CHANNEL=nightly`) read
+//!   `releases/download/nightly/update.json` and compare commits.
+//! * Local builds (`dev`) never check automatically on startup.
+//!
+//! The manifest lists the SHA-256 of every asset; each download must match it.
 //! Nothing is installed without the user clicking "Update now".
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -31,26 +39,41 @@ pub const CHANNEL: &str = match option_env!("OMNITREE_CHANNEL") {
 
 const COMMIT: Option<&str> = option_env!("OMNITREE_COMMIT");
 
+/// Name of the release asset written by CI (see `.github/workflows/release.yaml`).
+const MANIFEST_NAME: &str = "update.json";
+
 /// Largest download we accept (guards against a misbehaving server).
 const MAX_DOWNLOAD: u64 = 512 * 1024 * 1024;
+const MAX_MANIFEST: u64 = 256 * 1024;
 
+/// `update.json`, schema 1.
 #[derive(Debug, Clone, Deserialize)]
-struct GhRelease {
-    tag_name: String,
-    name: Option<String>,
-    body: Option<String>,
-    html_url: String,
+struct Manifest {
+    schema: u32,
+    version: String,
+    tag: String,
     #[serde(default)]
-    target_commitish: String,
+    commit: String,
     #[serde(default)]
-    assets: Vec<GhAsset>,
+    notes: String,
+    #[serde(default)]
+    page_url: String,
+    #[serde(default)]
+    assets: BTreeMap<String, ManifestAsset>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-struct GhAsset {
-    name: String,
-    browser_download_url: String,
+struct ManifestAsset {
+    sha256: String,
     #[serde(default)]
+    size: u64,
+}
+
+#[derive(Debug, Clone)]
+struct Package {
+    url: String,
+    file_name: String,
+    sha256: String,
     size: u64,
 }
 
@@ -60,18 +83,17 @@ pub struct UpdateInfo {
     pub version_label: String,
     pub notes: String,
     pub page_url: String,
-    package: Option<GhAsset>,
-    checksum: Option<GhAsset>,
+    package: Option<Package>,
 }
 
 impl UpdateInfo {
     /// False when there is no package for this platform; the UI then offers the release page.
     pub fn can_self_install(&self) -> bool {
-        self.package.is_some() && self.checksum.is_some()
+        self.package.is_some()
     }
 
     pub fn download_size(&self) -> Option<u64> {
-        self.package.as_ref().map(|a| a.size).filter(|&s| s > 0)
+        self.package.as_ref().map(|p| p.size).filter(|&s| s > 0)
     }
 }
 
@@ -107,93 +129,126 @@ fn agent() -> ureq::Agent {
     ureq::Agent::new_with_config(config)
 }
 
-fn fetch_release(path: &str) -> Result<Option<GhRelease>, String> {
-    let url = format!("https://api.github.com/repos/{}/{}", REPO, path);
-    match agent()
-        .get(&url)
-        .header("Accept", "application/vnd.github+json")
-        .call()
-    {
-        Ok(mut resp) => resp
-            .body_mut()
-            .read_json::<GhRelease>()
-            .map(Some)
-            .map_err(|e| format!("Unexpected response from GitHub: {}", e)),
-        Err(ureq::Error::StatusCode(404)) => Ok(None),
-        Err(ureq::Error::StatusCode(403)) => {
-            Err("GitHub rate limit reached, try again later".to_string())
-        }
-        Err(e) => Err(format!("Could not reach GitHub: {}", e)),
-    }
-}
-
-/// GitHub answers 404 both for "no release yet" and for "repository missing or private".
-/// Tell the two apart so a misconfigured build doesn't claim to be up to date.
-fn no_release_found() -> Result<CheckOutcome, String> {
-    let url = format!("https://api.github.com/repos/{}", REPO);
-    match agent().get(&url).header("Accept", "application/vnd.github+json").call() {
-        Ok(_) => Ok(CheckOutcome::UpToDate),
-        Err(ureq::Error::StatusCode(404)) => Err(format!(
-            "Update source github.com/{} was not found (the repository may be private)",
-            REPO
-        )),
-        Err(e) => Err(format!("Could not reach GitHub: {}", e)),
-    }
-}
-
-/// Blocking; call from a background thread.
-pub fn check() -> Result<CheckOutcome, String> {
+fn manifest_url() -> String {
     if CHANNEL == "nightly" {
-        let Some(rel) = fetch_release("releases/tags/nightly")? else {
-            return no_release_found();
-        };
+        format!("https://github.com/{}/releases/download/nightly/{}", REPO, MANIFEST_NAME)
+    } else {
+        format!("https://github.com/{}/releases/latest/download/{}", REPO, MANIFEST_NAME)
+    }
+}
+
+fn describe_http_error(e: ureq::Error) -> String {
+    match e {
+        ureq::Error::StatusCode(404) => format!(
+            "No update information found at github.com/{}. Either nothing has been released yet, \
+             or the repository is private.",
+            REPO
+        ),
+        ureq::Error::StatusCode(403) | ureq::Error::StatusCode(429) => {
+            "GitHub is temporarily refusing requests from your network. Try again in a few minutes.".into()
+        }
+        ureq::Error::StatusCode(code) => format!("GitHub returned HTTP {}", code),
+        ureq::Error::Timeout(_) => "Timed out contacting GitHub. Check your connection.".into(),
+        other => format!("Could not reach GitHub: {}", other),
+    }
+}
+
+fn fetch_manifest() -> Result<Manifest, String> {
+    let mut resp = agent()
+        .get(&manifest_url())
+        .call()
+        .map_err(describe_http_error)?;
+    let text = resp
+        .body_mut()
+        .with_config()
+        .limit(MAX_MANIFEST)
+        .read_to_string()
+        .map_err(|e| format!("Could not read update information: {}", e))?;
+    parse_manifest(&text)
+}
+
+fn parse_manifest(text: &str) -> Result<Manifest, String> {
+    let m: Manifest = serde_json::from_str(text.trim_start_matches('\u{feff}'))
+        .map_err(|e| format!("Update information is malformed: {}", e))?;
+    if m.schema != 1 {
+        return Err(format!(
+            "This version of OmniTree can't read the new update format (schema {}). \
+             Please download the latest release manually.",
+            m.schema
+        ));
+    }
+    if !is_safe_tag(&m.tag) {
+        return Err("Update information contains an invalid release tag".into());
+    }
+    Ok(m)
+}
+
+/// Tags are spliced into download URLs, so only allow plain tag characters.
+fn is_safe_tag(tag: &str) -> bool {
+    !tag.is_empty()
+        && tag.len() <= 64
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
+}
+
+/// Blocking; call from a background thread. Makes exactly one HTTP request.
+pub fn check() -> Result<CheckOutcome, String> {
+    let m = fetch_manifest()?;
+
+    if CHANNEL == "nightly" {
         if let Some(commit) = COMMIT {
-            if rel.target_commitish.eq_ignore_ascii_case(commit) {
+            if !m.commit.is_empty() && m.commit.eq_ignore_ascii_case(commit) {
                 return Ok(CheckOutcome::UpToDate);
             }
         }
-        let short: String = rel.target_commitish.chars().take(7).collect();
+        let short: String = m.commit.chars().take(7).collect();
         let label = if short.is_empty() {
             "Latest build".to_string()
         } else {
             format!("Latest build ({})", short)
         };
-        return Ok(CheckOutcome::Available(to_info(rel, label)));
+        return Ok(CheckOutcome::Available(to_info(m, label)));
     }
 
-    let Some(rel) = fetch_release("releases/latest")? else {
-        return no_release_found(); // nothing published yet, or repo inaccessible
-    };
-    match (parse_version(&rel.tag_name), parse_version(CURRENT_VERSION)) {
+    match (parse_version(&m.version), parse_version(CURRENT_VERSION)) {
         (Some(remote), Some(local)) if remote > local => {
-            let label = rel.tag_name.clone();
-            Ok(CheckOutcome::Available(to_info(rel, label)))
+            let label = format!("v{}", m.version.trim_start_matches(['v', 'V']));
+            Ok(CheckOutcome::Available(to_info(m, label)))
         }
         (Some(_), Some(_)) => Ok(CheckOutcome::UpToDate),
-        _ => Err(format!("Unrecognised release tag '{}'", rel.tag_name)),
+        _ => Err(format!("Unrecognised release version '{}'", m.version)),
     }
 }
 
-fn to_info(rel: GhRelease, version_label: String) -> UpdateInfo {
-    let wanted = package_asset_name();
-    let package = wanted.and_then(|w| rel.assets.iter().find(|a| a.name == w).cloned());
-    let checksum = package.as_ref().and_then(|p| {
-        let n = format!("{}.sha256", p.name);
-        rel.assets.iter().find(|a| a.name == n).cloned()
+fn to_info(m: Manifest, version_label: String) -> UpdateInfo {
+    let package = package_asset_name().and_then(|name| {
+        let a = m.assets.get(name)?;
+        let sha256 = a.sha256.trim().to_ascii_lowercase();
+        if sha256.len() != 64 || !sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None; // treat a bad checksum as "can't self-install"
+        }
+        Some(Package {
+            url: format!("https://github.com/{}/releases/download/{}/{}", REPO, m.tag, name),
+            file_name: name.to_string(),
+            sha256,
+            size: a.size,
+        })
     });
-    let mut notes = rel.body.clone().unwrap_or_default();
+    let mut notes = m.notes;
     if notes.chars().count() > 4000 {
         notes = notes.chars().take(4000).collect::<String>() + "\n...";
     }
-    if notes.trim().is_empty() {
-        notes = rel.name.clone().unwrap_or_default();
-    }
+    let page_url = if m.page_url.starts_with(&format!("https://github.com/{}/", REPO)) {
+        m.page_url
+    } else {
+        format!("https://github.com/{}/releases/tag/{}", REPO, m.tag)
+    };
     UpdateInfo {
         version_label,
         notes,
-        page_url: rel.html_url,
+        page_url,
         package,
-        checksum,
     }
 }
 
@@ -271,22 +326,13 @@ fn validate_url(url: &str) -> Result<(), String> {
     }
 }
 
-fn parse_checksum(text: &str) -> Option<String> {
-    let token = text.trim_start_matches('\u{feff}').split_whitespace().next()?;
-    let token = token.to_ascii_lowercase();
-    (token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit())).then_some(token)
-}
-
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
 fn download(url: &str, dest: &Path, progress: &DownloadProgress) -> Result<String, String> {
     validate_url(url)?;
-    let mut resp = agent()
-        .get(url)
-        .call()
-        .map_err(|e| format!("Download failed: {}", e))?;
+    let mut resp = agent().get(url).call().map_err(describe_http_error)?;
     if let Some(len) = resp.body().content_length() {
         if len > MAX_DOWNLOAD {
             return Err("Download is unexpectedly large".into());
@@ -314,36 +360,21 @@ fn download(url: &str, dest: &Path, progress: &DownloadProgress) -> Result<Strin
     Ok(hex(&hasher.finalize()))
 }
 
-fn fetch_text(url: &str) -> Result<String, String> {
-    validate_url(url)?;
-    let mut resp = agent()
-        .get(url)
-        .call()
-        .map_err(|e| format!("Download failed: {}", e))?;
-    resp.body_mut()
-        .with_config()
-        .limit(64 * 1024)
-        .read_to_string()
-        .map_err(|e| format!("Download failed: {}", e))
-}
-
 /// Downloads, verifies and installs the update. On success the new version has been
 /// started (or its installer launched) and the caller should close this instance.
 /// Blocking; call from a background thread.
 pub fn download_and_install(info: &UpdateInfo, progress: &DownloadProgress) -> Result<(), String> {
-    let (Some(pkg), Some(sum)) = (&info.package, &info.checksum) else {
+    let Some(pkg) = &info.package else {
         return Err("No installable package for this platform".into());
     };
-    let expected = parse_checksum(&fetch_text(&sum.browser_download_url)?)
-        .ok_or("Release checksum file is malformed")?;
 
     let dir = update_dir();
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).map_err(|e| format!("Cannot create {}: {}", dir.display(), e))?;
-    let file = dir.join(&pkg.name);
+    let file = dir.join(&pkg.file_name);
 
-    let actual = download(&pkg.browser_download_url, &file, progress)?;
-    if actual != expected {
+    let actual = download(&pkg.url, &file, progress)?;
+    if actual != pkg.sha256 {
         let _ = fs::remove_file(&file);
         return Err("Downloaded file failed its SHA-256 check; nothing was changed".into());
     }
@@ -489,13 +520,65 @@ mod tests {
         assert_eq!(parse_version("1.2.3+build5"), Some((1, 2, 3, true)));
     }
 
+    fn sample_manifest(tag: &str, sha: &str) -> String {
+        format!(
+            r#"{{"schema":1,"version":"0.2.0","tag":"{tag}","commit":"abcdef1234567","channel":"stable",
+               "notes":"- Fix things","page_url":"https://github.com/{REPO}/releases/tag/{tag}",
+               "assets":{{
+                 "OmniTree-windows-x64.exe":{{"sha256":"{sha}","size":10}},
+                 "OmniTree-windows-x64-setup.exe":{{"sha256":"{sha}","size":20}},
+                 "OmniTree-macos-universal.app.tar.gz":{{"sha256":"{sha}","size":30}}
+               }}}}"#
+        )
+    }
+
     #[test]
-    fn checksum_file_parsing() {
-        let h = "a".repeat(64);
-        assert_eq!(parse_checksum(&format!("\u{feff}{}  OmniTree.exe\r\n", h.to_uppercase())), Some(h.clone()));
-        assert_eq!(parse_checksum(&format!("{} *file", h)), Some(h));
-        assert_eq!(parse_checksum("nope"), None);
-        assert_eq!(parse_checksum(""), None);
+    fn manifest_parses_and_builds_release_urls() {
+        let sha = "A".repeat(64);
+        let m = parse_manifest(&format!("\u{feff}{}", sample_manifest("v0.2.0", &sha))).unwrap();
+        assert_eq!(m.version, "0.2.0");
+        let info = to_info(m, "v0.2.0".into());
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            let pkg = info.package.as_ref().expect("package for this platform");
+            assert!(pkg
+                .url
+                .starts_with(&format!("https://github.com/{}/releases/download/v0.2.0/", REPO)));
+            assert!(validate_url(&pkg.url).is_ok());
+            assert_eq!(pkg.sha256, "a".repeat(64), "checksum is normalised to lowercase");
+            assert!(info.download_size().is_some());
+        }
+        assert!(info.page_url.ends_with("/releases/tag/v0.2.0"));
+    }
+
+    #[test]
+    fn manifest_rejects_unsafe_tags_bad_schema_and_bad_checksums() {
+        let sha = "a".repeat(64);
+        assert!(parse_manifest(&sample_manifest("../../evil", &sha)).is_err());
+        assert!(parse_manifest(&sample_manifest("v1?x=1", &sha)).is_err());
+        assert!(parse_manifest(r#"{"schema":2,"version":"9.0.0","tag":"v9.0.0"}"#).is_err());
+        assert!(parse_manifest("not json").is_err());
+        let m = parse_manifest(&sample_manifest("v0.2.0", "nothex")).unwrap();
+        assert!(!to_info(m, "v0.2.0".into()).can_self_install());
+    }
+
+    #[test]
+    fn foreign_page_urls_are_replaced() {
+        let sha = "a".repeat(64);
+        let text = sample_manifest("v0.2.0", &sha).replace(
+            &format!("https://github.com/{}/releases/tag/v0.2.0", REPO),
+            "https://evil.example/",
+        );
+        let info = to_info(parse_manifest(&text).unwrap(), "v0.2.0".into());
+        assert_eq!(info.page_url, format!("https://github.com/{}/releases/tag/v0.2.0", REPO));
+    }
+
+    #[test]
+    fn manifest_urls_avoid_the_rate_limited_api() {
+        let u = manifest_url();
+        assert!(u.starts_with(&format!("https://github.com/{}/releases/", REPO)), "{u}");
+        assert!(!u.contains("api.github.com"));
+        assert!(u.ends_with("/update.json"));
     }
 
     #[test]
@@ -514,7 +597,7 @@ mod tests {
         assert_eq!(find_app_bundle(Path::new("/usr/local/bin/omnitree")), None);
     }
 
-    /// Hits the real GitHub API. Run with `cargo test -- --ignored live_`.
+    /// Downloads the real update manifest from GitHub. Run with `cargo test -- --ignored live_`.
     #[test]
     #[ignore]
     fn live_update_check_reports_a_clear_result() {

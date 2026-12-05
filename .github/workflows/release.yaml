@@ -196,6 +196,12 @@ jobs:
     needs: [build-windows, build-macos]
     runs-on: ubuntu-latest
     steps:
+      # Full history so the update manifest can list commits since the previous tag.
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - name: Download Built Artifacts
         uses: actions/download-artifact@v4
         with:
@@ -217,10 +223,45 @@ jobs:
             echo "prerelease=true" >> "$GITHUB_OUTPUT"
           fi
 
+      # update.json is what the in-app updater reads. It is downloaded as a normal release
+      # asset, so it isn't subject to the GitHub API's 60-requests-per-hour limit for
+      # anonymous clients. Keep the field names in sync with `Manifest` in src/updater.rs.
+      - name: Write Update Manifest (update.json)
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
+          CHANNEL: ${{ steps.meta.outputs.tag == 'nightly' && 'nightly' || 'stable' }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          VERSION=$(grep '^version =' Cargo.toml | head -n1 | cut -d '"' -f2)
+          PREV_TAG=$(git describe --tags --abbrev=0 --match 'v*' "${GITHUB_SHA}^" 2>/dev/null || true)
+          if [ -n "$PREV_TAG" ]; then RANGE="${PREV_TAG}..${GITHUB_SHA}"; else RANGE="${GITHUB_SHA}"; fi
+          NOTES=$(git log --no-merges --pretty='- %s' "$RANGE" | head -n 40)
+
+          ASSETS='{}'
+          for f in release-assets/*; do
+            name=$(basename "$f")
+            case "$name" in *.sha256|update.json) continue ;; esac
+            ASSETS=$(jq -c --arg n "$name" \
+              --arg h "$(sha256sum "$f" | cut -d' ' -f1)" \
+              --argjson s "$(stat -c%s "$f")" \
+              '. + {($n): {sha256: $h, size: $s}}' <<<"$ASSETS")
+          done
+
+          jq -n \
+            --arg version "$VERSION" --arg tag "$TAG" --arg commit "$GITHUB_SHA" \
+            --arg channel "$CHANNEL" --arg notes "$NOTES" \
+            --arg page_url "https://github.com/${REPO}/releases/tag/${TAG}" \
+            --argjson assets "$ASSETS" \
+            '{schema: 1, version: $version, tag: $tag, commit: $commit, channel: $channel,
+              notes: $notes, page_url: $page_url, assets: $assets}' > release-assets/update.json
+          cat release-assets/update.json
+
       - name: Delete Existing Nightly Tag (if rolling push)
         if: steps.meta.outputs.tag == 'nightly'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           gh release delete nightly --yes --cleanup-tag || true
 

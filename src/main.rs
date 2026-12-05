@@ -2,16 +2,25 @@
 
 mod app;
 mod arena;
+mod insights;
 mod scanner;
 mod treemap;
 mod updater;
 mod volumes;
+mod widgets;
 
 use app::OmniTreeApp;
 use eframe::egui;
 
 fn main() -> eframe::Result<()> {
     updater::cleanup_previous();
+
+    // `omnitree <folder-or-drive>` starts scanning it straight away
+    // (also what an "Open with OmniTree" shell entry passes).
+    let initial_scan = std::env::args_os()
+        .skip(1)
+        .map(std::path::PathBuf::from)
+        .find(|p| p.is_dir());
 
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -25,7 +34,7 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "OmniTree",
         native_options,
-        Box::new(|cc| Ok(Box::new(OmniTreeApp::new(cc)))),
+        Box::new(move |cc| Ok(Box::new(OmniTreeApp::new(cc, initial_scan)))),
     )
 }
 

@@ -1,21 +1,53 @@
-use crate::arena::{DriveArena, ExtStat, NodeId};
+use crate::arena::{DriveArena, ExtStat, NodeId, INVALID_NODE};
+use crate::insights::{self, Category, Insights};
 use crate::scanner::{scan_path, ScanProgress};
+use crate::treemap::{build_treemap, LayoutRect, TreemapTile};
 use crate::updater::{self, CheckOutcome, DownloadProgress, UpdateInfo};
 use crate::volumes::{list_volumes, watch_volumes, VolumeInfo};
-use crate::treemap::{build_treemap, LayoutRect, TreemapTile};
+use crate::widgets::{elide_end, elide_middle, format_count, format_duration_ms, format_pct};
 use crossbeam_channel::{unbounded, Receiver};
 use eframe::egui::{
-    self, Color32, CornerRadius, Panel, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
+    self, Color32, CornerRadius, FontId, Key, Painter, Panel, Pos2, Rect, RichText, Sense, Shape,
+    Stroke, StrokeKind, Vec2,
 };
 use rustc_hash::FxHashSet;
+use std::cmp::Ordering as CmpOrdering;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread;
+use std::time::Instant;
 
 const SEARCH_BOX_ID: &str = "omnitree_search_box";
+const SEARCH_LIMIT: usize = 5_000;
+
+#[cfg(windows)]
+const REVEAL_LABEL: &str = "Show in Explorer";
+#[cfg(target_os = "macos")]
+const REVEAL_LABEL: &str = "Show in Finder";
+#[cfg(not(any(windows, target_os = "macos")))]
+const REVEAL_LABEL: &str = "Open containing folder";
+
+#[cfg(windows)]
+const TRASH_LABEL: &str = "Move to Recycle Bin";
+#[cfg(not(windows))]
+const TRASH_LABEL: &str = "Move to Trash";
+
+const ROW_H: f32 = 22.0;
+const HEADER_H: f32 = 24.0;
+const SELECTION_BAR_H: f32 = 30.0;
+const INDENT: f32 = 16.0;
+
+const TEXT: Color32 = Color32::from_gray(232);
+const TEXT_DIM: Color32 = Color32::from_gray(150);
+const TEXT_NUM: Color32 = Color32::from_gray(205);
+const ACCENT: Color32 = Color32::from_rgb(90, 185, 255);
+const SELECTED_BG: Color32 = Color32::from_rgba_premultiplied(40, 80, 134, 120);
+const HOVER_BG: Color32 = Color32::from_rgba_premultiplied(14, 14, 14, 14);
+const BAR_TRACK: Color32 = Color32::from_rgba_premultiplied(10, 12, 16, 60);
+const BAR_FILL: Color32 = Color32::from_rgb(55, 140, 220);
 
 enum UpdateState {
     Idle,
@@ -32,37 +64,161 @@ enum UpdateMsg {
     Installed(Result<(), String>),
 }
 
+type ScanResult = Result<(DriveArena, Insights), String>;
+type TrashResult = (NodeId, PathBuf, Result<(), String>);
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum View {
+    Tree,
+    Largest,
+    Cleanup,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SortKey {
+    Name,
+    Allocated,
+    Logical,
+    Files,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Sort {
+    key: SortKey,
+    descending: bool,
+}
+
+impl Sort {
+    const DEFAULT: Sort = Sort { key: SortKey::Allocated, descending: true };
+}
+
+enum ScrollRequest {
+    /// Put the row in the middle of the viewport (jumps from the treemap / search).
+    Center(usize),
+    /// Scroll as little as possible to make the row visible (keyboard navigation).
+    Reveal(usize),
+}
+
+/// UI events collected while painting and applied afterwards, so painting only needs
+/// shared borrows of the arena.
+enum Action {
+    Select(NodeId),
+    Toggle(NodeId),
+    Expand(NodeId),
+    Collapse(NodeId),
+    Zoom(NodeId),
+    ShowInTree(NodeId),
+    Trash(NodeId),
+    Sort(SortKey),
+    SetView(View),
+    SetCategory(Category),
+    TreemapRoot(NodeId),
+    ClearSearch,
+    HighlightExt(Option<u16>),
+}
+
 struct VisibleRow {
     node_id: NodeId,
     depth: usize,
 }
 
+/// Horizontal extents of the table columns. Computed once per frame from the table
+/// width and shared by the header and every row, so they always line up.
+#[derive(Clone, Copy)]
+struct Columns {
+    name: (f32, f32),
+    share: Option<(f32, f32)>,
+    allocated: (f32, f32),
+    logical: Option<(f32, f32)>,
+    files: Option<(f32, f32)>,
+}
+
+impl Columns {
+    /// Drops the least important columns (Logical, then Share, then Files) rather than
+    /// squeezing the name column below a readable width.
+    fn layout(x0: f32, x1: f32) -> Self {
+        const GAP: f32 = 12.0;
+        const SIZE_W: f32 = 82.0;
+        const FILES_W: f32 = 78.0;
+        const MIN_NAME: f32 = 140.0;
+        let width = x1 - x0;
+        let share_w = if width > 620.0 { 118.0 } else { 56.0 };
+        let (mut logical, mut share, mut files) = (width > 760.0, true, true);
+        loop {
+            let fixed = SIZE_W
+                + GAP
+                + if logical { SIZE_W + GAP } else { 0.0 }
+                + if share { share_w + GAP } else { 0.0 }
+                + if files { FILES_W + GAP } else { 0.0 };
+            if width - 14.0 - fixed >= MIN_NAME || !(logical || share || files) {
+                break;
+            }
+            if logical {
+                logical = false;
+            } else if share {
+                share = false;
+            } else {
+                files = false;
+            }
+        }
+        let mut right = x1 - 8.0;
+        let mut take = |w: f32| {
+            let col = (right - w, right);
+            right -= w + GAP;
+            col
+        };
+        let files = files.then(|| take(FILES_W));
+        let logical = logical.then(|| take(SIZE_W));
+        let allocated = take(SIZE_W);
+        let share = share.then(|| take(share_w));
+        Columns {
+            name: (x0 + 6.0, right.max(x0 + 6.0)),
+            share,
+            allocated,
+            logical,
+            files,
+        }
+    }
+}
 pub struct OmniTreeApp {
     roots: Vec<VolumeInfo>,
-    volume_rx: Receiver<Vec<VolumeInfo>>,    selected_target: PathBuf,
+    volume_rx: Receiver<Vec<VolumeInfo>>,
+    selected_target: PathBuf,
     arena: Option<DriveArena>,
+    insights: Insights,
     expanded_dirs: FxHashSet<NodeId>,
     visible_rows: Vec<VisibleRow>,
 
-    // Navigation & Filtering
+    // Navigation, filtering & sorting
+    view: View,
+    sort: Sort,
+    cleanup_category: Option<Category>,
     treemap_root: NodeId,
     selected_node: Option<NodeId>,
     highlighted_ext: Option<u16>,
     use_allocated_size: bool,
     search_query: String,
     search_results: Vec<NodeId>,
+    search_total: usize,
+
+    // Table scroll state
+    scroll_request: Option<ScrollRequest>,
+    last_scroll_offset: f32,
+    last_viewport_h: f32,
 
     // Cached Treemap Geometry
     cached_tiles: Vec<TreemapTile>,
     last_treemap_bounds: (i32, i32, NodeId, bool),
 
-    // Async Scanner State
-    scan_rx: Option<Receiver<Result<DriveArena, String>>>,
+    // Background work
+    scan_rx: Option<Receiver<ScanResult>>,
     scan_progress: Option<Arc<ScanProgress>>,
+    scan_started: Option<Instant>,
+    scan_label: String,
+    trash_rx: Option<Receiver<TrashResult>>,
     status_msg: String,
     pending_delete: Option<NodeId>,
     volume_space: Option<(u64, u64)>,
-    scroll_to_row: Option<usize>,
 
     // Self-update
     update_state: UpdateState,
@@ -71,7 +227,7 @@ pub struct OmniTreeApp {
 }
 
 impl OmniTreeApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, initial_scan: Option<PathBuf>) -> Self {
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         let roots = list_volumes();
         let selected_target = roots
@@ -86,22 +242,32 @@ impl OmniTreeApp {
             volume_rx,
             selected_target,
             arena: None,
+            insights: Insights::default(),
             expanded_dirs: FxHashSet::default(),
             visible_rows: Vec::new(),
+            view: View::Tree,
+            sort: Sort::DEFAULT,
+            cleanup_category: None,
             treemap_root: 0,
             selected_node: None,
             highlighted_ext: None,
             use_allocated_size: true,
             search_query: String::new(),
             search_results: Vec::new(),
+            search_total: 0,
+            scroll_request: None,
+            last_scroll_offset: 0.0,
+            last_viewport_h: 400.0,
             cached_tiles: Vec::new(),
             last_treemap_bounds: (0, 0, u32::MAX, true),
             scan_rx: None,
             scan_progress: None,
+            scan_started: None,
+            scan_label: String::new(),
+            trash_rx: None,
             status_msg: "Select a drive or folder and click Scan.".to_string(),
             pending_delete: None,
             volume_space: None,
-            scroll_to_row: None,
             update_state: UpdateState::Idle,
             update_rx: None,
             show_update_window: false,
@@ -109,8 +275,15 @@ impl OmniTreeApp {
         if updater::auto_check_enabled() {
             app.check_for_updates(&cc.egui_ctx, false);
         }
+        if let Some(path) = initial_scan {
+            app.start_scan(path);
+        }
         app
     }
+
+    // ------------------------------------------------------------------------------
+    // Updates
+    // ------------------------------------------------------------------------------
 
     fn check_for_updates(&mut self, ctx: &egui::Context, manual: bool) {
         if matches!(
@@ -149,6 +322,49 @@ impl OmniTreeApp {
             self.roots = latest;
         }
 
+        // Scan finished?
+        if let Some(rx) = &self.scan_rx {
+            match rx.try_recv() {
+                Ok(result) => {
+                    let skipped = self
+                        .scan_progress
+                        .as_ref()
+                        .map(|p| p.skipped_errors.load(Ordering::Relaxed))
+                        .unwrap_or(0);
+                    self.scan_rx = None;
+                    self.scan_progress = None;
+                    self.scan_started = None;
+                    self.finish_scan(ctx, result, skipped);
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                }
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    self.scan_rx = None;
+                    self.scan_progress = None;
+                    self.scan_started = None;
+                    self.status_msg = "Scan failed: scanner thread terminated unexpectedly".into();
+                }
+            }
+        }
+
+        // Move-to-Trash finished?
+        if let Some(rx) = &self.trash_rx {
+            match rx.try_recv() {
+                Ok((id, path, result)) => {
+                    self.trash_rx = None;
+                    self.finish_trash(id, path, result);
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                }
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    self.trash_rx = None;
+                    self.status_msg = "Move to Trash failed unexpectedly".into();
+                }
+            }
+        }
+
         let Some(rx) = &self.update_rx else { return };
         let Ok(msg) = rx.try_recv() else { return };
         self.update_rx = None;
@@ -157,7 +373,7 @@ impl OmniTreeApp {
                 self.update_state = match result {
                     Ok(CheckOutcome::Available(info)) => UpdateState::Available(info),
                     Ok(CheckOutcome::UpToDate) => UpdateState::UpToDate,
-                    // Startup checks fail silently (offline, rate limited...).
+                    // Startup checks fail silently (offline, no release yet...).
                     Err(_) if !manual => UpdateState::Idle,
                     Err(e) => UpdateState::Failed(e),
                 };
@@ -188,6 +404,7 @@ impl OmniTreeApp {
             .collapsible(false)
             .resizable(false)
             .default_width(460.0)
+            .max_width(520.0)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
                 ui.heading("OmniTree");
@@ -211,10 +428,16 @@ impl OmniTreeApp {
                         });
                     }
                     UpdateState::UpToDate => {
-                        ui.label(RichText::new("✔ You are running the latest version.").color(Color32::LIGHT_GREEN));
+                        ui.label(
+                            RichText::new("✔ You are running the latest version.")
+                                .color(Color32::LIGHT_GREEN),
+                        );
                     }
                     UpdateState::Available(info) => {
-                        ui.label(RichText::new(format!("Update available: {}", info.version_label)).strong());
+                        ui.label(
+                            RichText::new(format!("Update available: {}", info.version_label))
+                                .strong(),
+                        );
                         if let Some(size) = info.download_size() {
                             ui.small(format!("Download size: {}", format_bytes(size)));
                         }
@@ -299,6 +522,10 @@ impl OmniTreeApp {
         }
     }
 
+    // ------------------------------------------------------------------------------
+    // Scanning
+    // ------------------------------------------------------------------------------
+
     fn start_scan(&mut self, path: PathBuf) {
         if let Some(prev) = &self.scan_progress {
             prev.cancel_flag.store(true, Ordering::Relaxed);
@@ -310,43 +537,61 @@ impl OmniTreeApp {
         self.selected_target = path.clone();
         self.scan_progress = Some(progress);
         self.scan_rx = Some(rx);
-        self.status_msg = format!("Scanning {}...", path.display());
+        self.scan_started = Some(Instant::now());
+        self.scan_label = path.display().to_string();
 
         thread::spawn(move || {
-            let res = scan_path(&path, progress_clone);
+            let res = scan_path(&path, progress_clone).map(|arena| {
+                // Cheap compared to the scan; doing it here keeps the UI responsive.
+                let found = insights::analyze(&arena);
+                (arena, found)
+            });
             let _ = tx.send(res);
         });
     }
 
-    fn finish_scan(&mut self, result: Result<DriveArena, String>, skipped: u64) {
+    fn cancel_scan(&mut self) {
+        if let Some(prog) = &self.scan_progress {
+            prog.cancel_flag.store(true, Ordering::Relaxed);
+        }
+    }
+
+    fn finish_scan(&mut self, ctx: &egui::Context, result: ScanResult, skipped: u64) {
         match result {
-            Ok(arena) => {
-                let total_nodes = arena.nodes.len();
+            Ok((arena, found)) => {
+                let total_nodes = arena.nodes.len() as u64;
                 let ms = arena.scan_duration_ms.max(1);
-                let rate = (total_nodes as u128 * 1000) / ms;
                 self.status_msg = format!(
-                    "[{}] Indexed {} items in {} ms ({} items/sec)",
-                    arena.scanner_backend, total_nodes, ms, rate
+                    "Indexed {} items in {} ({})",
+                    format_count(total_nodes),
+                    format_duration_ms(ms),
+                    arena.scanner_backend
                 );
                 if skipped > 0 {
-                    self.status_msg
-                        .push_str(&format!(" - {} entries were unreadable and skipped", skipped));
+                    self.status_msg.push_str(&format!(
+                        " • {} unreadable entries skipped",
+                        format_count(skipped)
+                    ));
                 }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
+                    "OmniTree — {}",
+                    arena.root_path.display()
+                )));
                 self.volume_space = crate::scanner::volume_space(&arena.root_path);
                 self.arena = Some(arena);
+                self.insights = found;
                 self.expanded_dirs.clear();
                 self.expanded_dirs.insert(0);
                 self.treemap_root = 0;
                 self.selected_node = Some(0);
                 self.highlighted_ext = None;
                 self.pending_delete = None;
+                self.cleanup_category = None;
                 // Node ids from the previous arena are meaningless now.
-                self.search_results = match &self.arena {
-                    Some(a) => a.search(&self.search_query, 5_000),
-                    None => Vec::new(),
-                };
+                self.refresh_search();
                 self.invalidate_treemap();
                 self.rebuild_visible_rows();
+                self.scroll_request = Some(ScrollRequest::Center(0));
             }
             Err(err) => {
                 self.status_msg = if err == crate::scanner::CANCELLED {
@@ -356,59 +601,6 @@ impl OmniTreeApp {
                 };
             }
         }
-    }
-
-    fn rebuild_visible_rows(&mut self) {
-        self.visible_rows.clear();
-        let Some(arena) = &self.arena else { return };
-
-        if !self.search_query.trim().is_empty() {
-            for &id in &self.search_results {
-                if !arena.nodes[id as usize].is_deleted() {
-                    self.visible_rows
-                        .push(VisibleRow { node_id: id, depth: 0 });
-                }
-            }
-            return;
-        }
-
-        fn dfs(
-            arena: &DriveArena,
-            expanded: &FxHashSet<NodeId>,
-            id: NodeId,
-            depth: usize,
-            out: &mut Vec<VisibleRow>,
-        ) {
-            if arena.nodes[id as usize].is_deleted() {
-                return;
-            }
-            out.push(VisibleRow { node_id: id, depth });
-            if arena.nodes[id as usize].is_dir() && expanded.contains(&id) {
-                for &child in arena.children(id) {
-                    dfs(arena, expanded, child, depth + 1, out);
-                }
-            }
-        }
-
-        dfs(arena, &self.expanded_dirs, 0, 0, &mut self.visible_rows);
-    }
-
-    /// Expands every ancestor of `id` in the tree table and scrolls it into view.
-    fn reveal_in_tree(&mut self, id: NodeId) {
-        let Some(arena) = &self.arena else { return };
-        if !self.search_query.trim().is_empty() {
-            if let Some(idx) = self.visible_rows.iter().position(|r| r.node_id == id) {
-                self.scroll_to_row = Some(idx);
-            }
-            return;
-        }
-        let mut p = arena.nodes[id as usize].parent;
-        while p != crate::arena::INVALID_NODE {
-            self.expanded_dirs.insert(p);
-            p = arena.nodes[p as usize].parent;
-        }
-        self.rebuild_visible_rows();
-        self.scroll_to_row = self.visible_rows.iter().position(|r| r.node_id == id);
     }
 
     fn rescan(&mut self) {
@@ -423,39 +615,317 @@ impl OmniTreeApp {
         self.start_scan(target);
     }
 
-    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.pending_delete.is_some() {
-            return; // The confirmation dialog owns the keyboard
+    // ------------------------------------------------------------------------------
+    // Rows, sorting & navigation
+    // ------------------------------------------------------------------------------
+
+    fn searching(&self) -> bool {
+        !self.search_query.trim().is_empty()
+    }
+
+    fn refresh_search(&mut self) {
+        let (results, total) = match &self.arena {
+            Some(a) => a.search_counted(&self.search_query, SEARCH_LIMIT),
+            None => (Vec::new(), 0),
+        };
+        self.search_results = results;
+        self.search_total = total;
+    }
+
+    fn clear_search(&mut self) {
+        self.search_query.clear();
+        self.search_results.clear();
+        self.search_total = 0;
+    }
+
+    /// The flat list shown by the current view (search, largest files, cleanup).
+    fn flat_source(&self) -> Option<Vec<NodeId>> {
+        if self.searching() {
+            return Some(self.search_results.clone());
         }
-        let (f5, ctrl_f, del, backspace) = ctx.input(|i| {
-            (
-                i.key_pressed(egui::Key::F5),
-                i.modifiers.command && i.key_pressed(egui::Key::F),
-                i.key_pressed(egui::Key::Delete),
-                i.key_pressed(egui::Key::Backspace),
-            )
-        });
-        if f5 {
-            self.rescan();
+        match self.view {
+            View::Tree => None,
+            View::Largest => Some(self.insights.largest_files.clone()),
+            View::Cleanup => Some(
+                self.cleanup_category
+                    .and_then(|c| self.insights.group(c))
+                    .map(|g| g.items.clone())
+                    .unwrap_or_default(),
+            ),
         }
-        if ctrl_f {
-            ctx.memory_mut(|m| m.request_focus(egui::Id::new(SEARCH_BOX_ID)));
+    }
+
+    fn is_flat(&self) -> bool {
+        self.searching() || self.view != View::Tree
+    }
+
+    fn rebuild_visible_rows(&mut self) {
+        self.visible_rows.clear();
+        let Some(arena) = &self.arena else { return };
+        let sort = self.sort;
+
+        if let Some(mut ids) = self.flat_source() {
+            ids.retain(|&id| !arena.nodes[id as usize].is_deleted());
+            // Search results and the largest-files list come pre-sorted by size.
+            if !(sort == Sort::DEFAULT) {
+                ids.sort_by(|&a, &b| compare_nodes(arena, sort, a, b));
+            }
+            self.visible_rows
+                .extend(ids.into_iter().map(|node_id| VisibleRow { node_id, depth: 0 }));
+            return;
         }
-        if ctx.egui_wants_keyboard_input() {
-            return; // Don't steal Delete/Backspace from the search box
-        }
-        if del {
-            if let Some(sel) = self.selected_node.filter(|&s| s != 0) {
-                self.pending_delete = Some(sel);
+
+        // Folder tree: iterative DFS (deep trees would overflow a recursive walk).
+        let mut stack: Vec<(NodeId, usize)> = vec![(0, 0)];
+        let mut children: Vec<NodeId> = Vec::new();
+        while let Some((id, depth)) = stack.pop() {
+            let node = &arena.nodes[id as usize];
+            if node.is_deleted() {
+                continue;
+            }
+            self.visible_rows.push(VisibleRow { node_id: id, depth });
+            if node.is_dir() && self.expanded_dirs.contains(&id) {
+                children.clear();
+                children.extend(
+                    arena
+                        .children(id)
+                        .iter()
+                        .copied()
+                        .filter(|&c| !arena.nodes[c as usize].is_deleted()),
+                );
+                if sort != Sort::DEFAULT {
+                    children.sort_by(|&a, &b| compare_nodes(arena, sort, a, b));
+                }
+                // Reverse so the first child is popped first.
+                stack.extend(children.iter().rev().map(|&c| (c, depth + 1)));
             }
         }
-        if backspace && self.treemap_root != 0 {
-            if let Some(arena) = &self.arena {
-                let p = arena.nodes[self.treemap_root as usize].parent;
-                if p != crate::arena::INVALID_NODE {
-                    self.treemap_root = p;
-                    self.invalidate_treemap();
+    }
+
+    fn selected_row_index(&self) -> Option<usize> {
+        let sel = self.selected_node?;
+        self.visible_rows.iter().position(|r| r.node_id == sel)
+    }
+
+    /// Switches to the folder tree, expands every ancestor of `id` and scrolls to it.
+    fn reveal_in_tree(&mut self, id: NodeId) {
+        let Some(arena) = &self.arena else { return };
+        if !arena.is_attached(id) {
+            return;
+        }
+        let mut p = arena.nodes[id as usize].parent;
+        while p != INVALID_NODE {
+            self.expanded_dirs.insert(p);
+            p = arena.nodes[p as usize].parent;
+        }
+        if self.searching() {
+            self.clear_search();
+        }
+        self.view = View::Tree;
+        self.selected_node = Some(id);
+        self.rebuild_visible_rows();
+        if let Some(idx) = self.selected_row_index() {
+            self.scroll_request = Some(ScrollRequest::Center(idx));
+        }
+    }
+
+    fn select_index(&mut self, idx: usize) {
+        if let Some(row) = self.visible_rows.get(idx) {
+            self.selected_node = Some(row.node_id);
+            self.scroll_request = Some(ScrollRequest::Reveal(idx));
+        }
+    }
+
+    fn set_treemap_root(&mut self, id: NodeId) {
+        let Some(arena) = &self.arena else { return };
+        let node = &arena.nodes[id as usize];
+        let target = if node.is_dir() { id } else { node.parent };
+        if target != INVALID_NODE && target != self.treemap_root {
+            self.treemap_root = target;
+            self.invalidate_treemap();
+        }
+    }
+
+    fn treemap_up(&mut self) {
+        if self.treemap_root == 0 {
+            return;
+        }
+        if let Some(arena) = &self.arena {
+            let p = arena.nodes[self.treemap_root as usize].parent;
+            if p != INVALID_NODE {
+                self.treemap_root = p;
+                self.invalidate_treemap();
+            }
+        }
+    }
+
+    fn apply(&mut self, actions: Vec<Action>) {
+        let mut rebuild = false;
+        for action in actions {
+            match action {
+                Action::Select(id) => self.selected_node = Some(id),
+                Action::Toggle(id) => {
+                    if !self.expanded_dirs.remove(&id) {
+                        self.expanded_dirs.insert(id);
+                    }
+                    rebuild = true;
                 }
+                Action::Expand(id) => rebuild |= self.expanded_dirs.insert(id),
+                Action::Collapse(id) => rebuild |= self.expanded_dirs.remove(&id),
+                Action::Zoom(id) => self.set_treemap_root(id),
+                Action::ShowInTree(id) => {
+                    self.reveal_in_tree(id);
+                    rebuild = false; // reveal_in_tree already rebuilt
+                }
+                Action::Trash(id) => {
+                    if id != 0 && self.trash_rx.is_none() {
+                        self.pending_delete = Some(id);
+                    }
+                }
+                Action::Sort(key) => {
+                    self.sort = if self.sort.key == key {
+                        Sort { key, descending: !self.sort.descending }
+                    } else {
+                        // Names read naturally A→Z; sizes and counts largest first.
+                        Sort { key, descending: key != SortKey::Name }
+                    };
+                    rebuild = true;
+                }
+                Action::SetView(v) => {
+                    if self.searching() {
+                        self.clear_search();
+                    }
+                    self.view = v;
+                    if v == View::Cleanup && self.cleanup_category.is_none() {
+                        self.cleanup_category = self.default_cleanup_category();
+                    }
+                    rebuild = true;
+                }
+                Action::SetCategory(c) => {
+                    self.cleanup_category = Some(c);
+                    rebuild = true;
+                }
+                Action::TreemapRoot(id) => {
+                    if id != self.treemap_root {
+                        self.treemap_root = id;
+                        self.invalidate_treemap();
+                    }
+                }
+                Action::ClearSearch => {
+                    self.clear_search();
+                    rebuild = true;
+                }
+                Action::HighlightExt(e) => self.highlighted_ext = e,
+            }
+        }
+        if rebuild {
+            self.rebuild_visible_rows();
+        }
+    }
+
+    /// The largest category that's safe to clean, else the largest overall.
+    fn default_cleanup_category(&self) -> Option<Category> {
+        let arena = self.arena.as_ref()?;
+        let size = |c: Category| {
+            self.insights
+                .group(c)
+                .map(|g| insights::live_total(arena, &g.items, true).0)
+                .unwrap_or(0)
+        };
+        let groups = || self.insights.groups.iter().map(|g| g.category);
+        groups()
+            .filter(|c| c.deletable())
+            .max_by_key(|&c| size(c))
+            .or_else(|| groups().max_by_key(|&c| size(c)))
+    }
+
+    fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        if self.pending_delete.is_some() || self.show_update_window {
+            return; // Dialogs own the keyboard
+        }
+        let pressed = |k: Key| ctx.input(|i| i.key_pressed(k));
+        if pressed(Key::F5) {
+            self.rescan();
+        }
+        // consume_key checks the modifiers held when the key went down, so quick
+        // presses register even if Ctrl is released within the same frame.
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::F)) {
+            ctx.memory_mut(|m| m.request_focus(egui::Id::new(SEARCH_BOX_ID)));
+        }
+        if self.arena.is_some() {
+            for (key, view) in [(Key::Num1, View::Tree), (Key::Num2, View::Largest), (Key::Num3, View::Cleanup)] {
+                if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, key)) {
+                    self.apply(vec![Action::SetView(view)]);
+                    return;
+                }
+            }
+        }
+        if pressed(Key::Escape) && self.searching() {
+            self.clear_search();
+            self.rebuild_visible_rows();
+            ctx.memory_mut(|m| m.surrender_focus(egui::Id::new(SEARCH_BOX_ID)));
+            return;
+        }
+        if ctx.egui_wants_keyboard_input() || self.arena.is_none() {
+            return; // Don't steal keys from the search box
+        }
+
+        let rows = self.visible_rows.len();
+        if rows == 0 {
+            return;
+        }
+        let stride = ROW_H + ctx.global_style().spacing.item_spacing.y;
+        let page = ((self.last_viewport_h / stride) as usize).saturating_sub(1).max(1);
+        let current = self.selected_row_index();
+        let at = current.unwrap_or(0);
+
+        let mut actions = Vec::new();
+        if pressed(Key::ArrowDown) {
+            self.select_index(current.map_or(0, |i| (i + 1).min(rows - 1)));
+        } else if pressed(Key::ArrowUp) {
+            self.select_index(at.saturating_sub(1));
+        } else if pressed(Key::PageDown) {
+            self.select_index((at + page).min(rows - 1));
+        } else if pressed(Key::PageUp) {
+            self.select_index(at.saturating_sub(page));
+        } else if pressed(Key::Home) {
+            self.select_index(0);
+        } else if pressed(Key::End) {
+            self.select_index(rows - 1);
+        } else if let (Some(i), Some(arena)) = (current, &self.arena) {
+            let id = self.visible_rows[i].node_id;
+            let node = &arena.nodes[id as usize];
+            let tree = !self.is_flat();
+            if pressed(Key::ArrowRight) && tree && node.is_dir() {
+                if self.expanded_dirs.contains(&id) {
+                    actions.push(Action::Select(self.visible_rows.get(i + 1).map_or(id, |r| r.node_id)));
+                } else {
+                    actions.push(Action::Expand(id));
+                }
+            } else if pressed(Key::ArrowLeft) && tree {
+                if node.is_dir() && self.expanded_dirs.contains(&id) && id != 0 {
+                    actions.push(Action::Collapse(id));
+                } else if node.parent != INVALID_NODE {
+                    actions.push(Action::Select(node.parent));
+                }
+            } else if pressed(Key::Enter) {
+                if tree {
+                    actions.push(Action::Zoom(id));
+                } else {
+                    actions.push(Action::ShowInTree(id));
+                }
+            } else if pressed(Key::Delete) {
+                actions.push(Action::Trash(id));
+            }
+        }
+        if pressed(Key::Backspace) {
+            self.treemap_up();
+        }
+        let moved_to_parent = actions.iter().any(|a| matches!(a, Action::Select(_)));
+        self.apply(actions);
+        if moved_to_parent {
+            if let Some(i) = self.selected_row_index() {
+                self.scroll_request = Some(ScrollRequest::Reveal(i));
             }
         }
     }
@@ -464,42 +934,69 @@ impl OmniTreeApp {
         self.last_treemap_bounds = (0, 0, u32::MAX, true);
     }
 
+    // ------------------------------------------------------------------------------
+    // Export & delete
+    // ------------------------------------------------------------------------------
+
+    /// Exports what the table shows: the treemap folder's contents in the folder tree,
+    /// or the current list in the other views.
     fn export_csv(&mut self) {
         let Some(arena) = &self.arena else { return };
+        let ids: Vec<NodeId> = if self.is_flat() {
+            self.visible_rows.iter().map(|r| r.node_id).collect()
+        } else {
+            arena.children(self.treemap_root).to_vec()
+        };
+        let default_name = match (self.searching(), self.view) {
+            (true, _) => "omnitree_search.csv",
+            (false, View::Tree) => "omnitree_folder.csv",
+            (false, View::Largest) => "omnitree_largest_files.csv",
+            (false, View::Cleanup) => "omnitree_cleanup.csv",
+        };
         let Some(save_path) = rfd::FileDialog::new()
-            .set_file_name("omnitree_report.csv")
+            .set_file_name(default_name)
             .add_filter("CSV", &["csv"])
             .save_file()
         else {
             return;
         };
 
-        let result = (|| -> std::io::Result<()> {
+        let result = (|| -> std::io::Result<usize> {
             let mut w = BufWriter::new(File::create(&save_path)?);
             writeln!(w, "Path,Type,AllocatedBytes,LogicalBytes,Files")?;
-            for &child in arena.children(self.treemap_root) {
-                let n = &arena.nodes[child as usize];
+            let mut rows = 0;
+            for id in ids {
+                let n = &arena.nodes[id as usize];
                 if n.is_deleted() {
                     continue;
                 }
-                let p = arena.full_path(child);
                 writeln!(
                     w,
                     "{},{},{},{},{}",
-                    csv_field(&p.to_string_lossy()),
+                    csv_field(&arena.full_path(id).to_string_lossy()),
                     if n.is_dir() { "DIR" } else { "FILE" },
                     n.allocated_size,
                     n.logical_size,
                     n.file_count
                 )?;
+                rows += 1;
             }
-            w.flush()
+            w.flush()?;
+            Ok(rows)
         })();
 
         self.status_msg = match result {
-            Ok(()) => format!("Exported CSV to {}", save_path.display()),
+            Ok(rows) => format!("Exported {} rows to {}", format_count(rows as u64), save_path.display()),
             Err(e) => format!("CSV export failed: {}", e),
         };
+    }
+
+    /// True when the node belongs to a cleanup category that must be handled by the OS.
+    fn is_protected(&self, id: NodeId) -> bool {
+        self.insights
+            .groups
+            .iter()
+            .any(|g| !g.category.deletable() && g.items.contains(&id))
     }
 
     /// Modal confirmation shown before anything is moved to the Trash.
@@ -511,25 +1008,26 @@ impl OmniTreeApp {
         };
         let path = arena.full_path(id);
         let node = arena.nodes[id as usize];
-        let summary = format!(
-            "{} ({}{})",
-            path.display(),
-            format_bytes(node.allocated_size),
-            if node.is_dir() {
-                format!(", {} files", node.file_count)
-            } else {
-                String::new()
-            }
-        );
+        let name = arena.node_name(id).to_string();
 
         let mut confirmed = false;
         let mut cancelled = false;
         egui::Window::new("Move to Trash?")
             .collapsible(false)
             .resizable(false)
+            .min_width(380.0)
+            .max_width(520.0)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.label(summary);
+                ui.label(RichText::new(format!("{}{}", name, if node.is_dir() { "  (folder)" } else { "" })).strong());
+                ui.add(egui::Label::new(RichText::new(path.to_string_lossy()).monospace().color(TEXT_DIM)).wrap());
+                ui.add_space(4.0);
+                let mut detail = format!("{} on disk", format_bytes(node.allocated_size));
+                if node.is_dir() {
+                    detail.push_str(&format!(" • {} files", format_count(node.file_count as u64)));
+                }
+                ui.label(detail);
+                ui.small("You can restore it from the Recycle Bin / Trash.");
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     if ui
@@ -543,135 +1041,239 @@ impl OmniTreeApp {
                     }
                 });
             });
-        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
             cancelled = true;
         }
 
         if confirmed {
             self.pending_delete = None;
-            if let Some(arena) = &mut self.arena {
-                match trash::delete(&path) {
-                    Ok(()) => {
-                        arena.mark_deleted_and_subtract(id);
-                        self.status_msg = format!("Moved to Trash: {}", path.display());
-                        if self.selected_node == Some(id) {
-                            self.selected_node = None;
-                        }
-                        if arena.nodes[self.treemap_root as usize].is_deleted() {
-                            self.treemap_root = 0;
-                        }
-                        self.invalidate_treemap();
-                        self.rebuild_visible_rows();
-                    }
-                    Err(e) => {
-                        self.status_msg = format!("Failed to trash {}: {}", path.display(), e);
-                    }
-                }
-            }
+            // Recycling a large folder can take seconds; never block the UI on it.
+            let (tx, rx) = unbounded();
+            self.trash_rx = Some(rx);
+            self.status_msg = format!("Moving {} to Trash...", name);
+            let ctx = ctx.clone();
+            thread::spawn(move || {
+                let result = trash::delete(&path).map_err(|e| e.to_string());
+                let _ = tx.send((id, path, result));
+                ctx.request_repaint();
+            });
         } else if cancelled {
             self.pending_delete = None;
         }
     }
-}
-impl eframe::App for OmniTreeApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.poll_background(ui.ctx());
 
-        // Poll background scanner
-        if let Some(rx) = &self.scan_rx {
-            match rx.try_recv() {
-                Ok(result) => {
-                    let skipped = self
-                        .scan_progress
-                        .as_ref()
-                        .map(|p| p.skipped_errors.load(Ordering::Relaxed))
-                        .unwrap_or(0);
-                    self.scan_rx = None;
-                    self.scan_progress = None;
-                    self.finish_scan(result, skipped);
+    fn finish_trash(&mut self, id: NodeId, path: PathBuf, result: Result<(), String>) {
+        let Some(arena) = &mut self.arena else { return };
+        match result {
+            Ok(()) => {
+                let freed = arena.nodes[id as usize].allocated_size;
+                let parent = arena.nodes[id as usize].parent;
+                arena.mark_deleted_and_subtract(id);
+                self.status_msg = format!("Moved to Trash: {} ({})", path.display(), format_bytes(freed));
+                if self.selected_node == Some(id) {
+                    self.selected_node = (parent != INVALID_NODE).then_some(parent);
                 }
-                Err(crossbeam_channel::TryRecvError::Empty) => ui.ctx().request_repaint(),
-                Err(crossbeam_channel::TryRecvError::Disconnected) => {
-                    self.scan_rx = None;
-                    self.scan_progress = None;
-                    self.status_msg = "Scan failed: scanner thread terminated unexpectedly".into();
+                if arena.nodes[self.treemap_root as usize].is_deleted() {
+                    self.treemap_root = 0;
                 }
+                if let Some(sel) = self.selected_node {
+                    if arena.nodes[sel as usize].is_deleted() {
+                        self.selected_node = Some(0);
+                    }
+                }
+                self.invalidate_treemap();
+                self.rebuild_visible_rows();
+            }
+            Err(e) => {
+                self.status_msg = format!("Couldn't move {} to Trash: {}", path.display(), e);
             }
         }
-        self.handle_shortcuts(ui.ctx());
+    }
+}
 
-        // 1. Top Toolbar
-        Panel::top("top_bar").show(ui, |ui| {
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.heading(
-                    RichText::new("⚡ OmniTree")
-                        .strong()
-                        .color(Color32::from_rgb(90, 185, 255)),
-                );
-                ui.separator();
+// ----------------------------------------------------------------------------------
+// Frame
+// ----------------------------------------------------------------------------------
 
-                let selected_label = self
-                    .roots
-                    .iter()
-                    .find(|v| v.path == self.selected_target)
-                    .map(|v| v.display())
-                    .unwrap_or_else(|| format!("📁 {}", self.selected_target.display()));
-                egui::ComboBox::from_id_salt("drive_picker")
-                    .selected_text(selected_label)
-                    .width(330.0)
-                    .show_ui(ui, |ui| {
-                        for v in &self.roots {
-                            ui.selectable_value(&mut self.selected_target, v.path.clone(), v.display());
-                        }
-                    });
+impl eframe::App for OmniTreeApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.poll_background(&ctx);
+        self.handle_shortcuts(&ctx);
+
+        let full = ui.max_rect();
+        let top_h = Panel::top("top_bar").show(ui, |ui| self.render_toolbar(ui)).response.rect.height();
+        let status_h = Panel::bottom("status_bar").show(ui, |ui| self.render_status_bar(ui)).response.rect.height();
+
+        if self.arena.is_some() {
+            // Size the side and bottom panels from the window so the table always keeps
+            // room for a useful number of rows, even at the minimum window size.
+            // Measured rather than ui.available_size(): the root Ui still reports the full
+            // window there even after the top and bottom bars took their space.
+            let avail = Vec2::new(full.width(), full.height() - top_h - status_h);
+            Panel::right("ext_panel")
+                .resizable(true)
+                .default_size((avail.x * 0.2).clamp(180.0, 260.0))
+                .min_size(150.0)
+                .max_size((avail.x * 0.28).max(170.0))
+                .show(ui, |ui| self.render_ext_panel(ui));
+
+            let table_min = 6.0 * ROW_H + HEADER_H + SELECTION_BAR_H + 40.0;
+            Panel::bottom("treemap_panel")
+                .resizable(true)
+                .default_size((avail.y * 0.42).clamp(140.0, 360.0))
+                .min_size(120.0)
+                .max_size((avail.y - table_min).max(120.0))
+                .show(ui, |ui| self.render_treemap_panel(ui));
+        }
+
+        self.show_delete_confirmation(&ctx);
+        self.render_update_window(&ctx);
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            if self.arena.is_some() {
+                self.render_main(ui);
+            } else {
+                self.render_welcome(ui);
+            }
+        });
+    }
+}
+
+impl OmniTreeApp {
+    fn render_toolbar(&mut self, ui: &mut egui::Ui) {
+        let mut actions = Vec::new();
+        ui.add_space(4.0);
+
+        // Row 1: what to scan
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("OmniTree").heading().strong().color(ACCENT));
+            ui.separator();
+
+            let picker_w = (ui.available_width() - 420.0).clamp(180.0, 380.0);
+            let selected_label = self
+                .roots
+                .iter()
+                .find(|v| v.path == self.selected_target)
+                .map(|v| v.display())
+                .unwrap_or_else(|| self.selected_target.display().to_string());
+            egui::ComboBox::from_id_salt("drive_picker")
+                .selected_text(elide_end(&selected_label, picker_w - 30.0, |s| {
+                    text_width(ui.painter(), s, &FontId::proportional(14.0))
+                }))
+                .width(picker_w)
+                .show_ui(ui, |ui| {
+                    for v in &self.roots {
+                        ui.selectable_value(&mut self.selected_target, v.path.clone(), v.display());
+                    }
+                })
+                .response
+                .on_hover_text(selected_label);
+            if ui
+                .small_button("⟳")
+                .on_hover_text("Refresh the drive list (drives are also detected automatically when plugged in)")
+                .clicked()
+            {
+                self.roots = list_volumes();
+            }
+
+            if self.scan_rx.is_some() {
+                if ui.button("⏹ Cancel scan").clicked() {
+                    self.cancel_scan();
+                }
+            } else {
                 if ui
-                    .small_button("⟳")
-                    .on_hover_text("Refresh drive list (drives are also detected automatically when plugged in)")
+                    .button(RichText::new("▶ Scan").strong())
+                    .on_hover_text("Scan the selected drive")
                     .clicked()
                 {
-                    self.roots = list_volumes();
+                    let target = self.selected_target.clone();
+                    self.start_scan(target);
                 }
-
-                if ui.button("📂 Browse...").clicked() {
+                if ui.button("Scan folder…").on_hover_text("Pick a single folder to scan").clicked() {
                     if let Some(folder) = rfd::FileDialog::new().pick_folder() {
                         self.start_scan(folder);
                     }
                 }
+                if self.arena.is_some()
+                    && ui
+                        .button("🔄 Rescan")
+                        .on_hover_text("Scan the same location again (F5)")
+                        .clicked()
+                {
+                    self.rescan();
+                }
+            }
 
-                let is_scanning = self.scan_rx.is_some();
-                if !is_scanning {
-                    if ui.button(RichText::new("🚀 Scan Now").strong()).clicked() {
-                        let target = self.selected_target.clone();
-                        self.start_scan(target);
-                    }
-                    if self.arena.is_some()
-                        && ui
-                            .button("🔄 Rescan")
-                            .on_hover_text("Scan the current folder again (F5)")
-                            .clicked()
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.button("ℹ").on_hover_text("About & updates").clicked() {
+                    self.show_update_window = true;
+                }
+                if let UpdateState::Available(info) = &self.update_state {
+                    let label = format!("⬆ Update to {}", info.version_label);
+                    if ui
+                        .button(RichText::new(label).color(Color32::from_rgb(120, 220, 140)))
+                        .clicked()
                     {
-                        self.rescan();
+                        self.show_update_window = true;
                     }
-                } else if ui.button("⏹ Cancel").clicked() {
-                    if let Some(prog) = &self.scan_progress {
-                        prog.cancel_flag.store(true, Ordering::Relaxed);
+                }
+            });
+        });
+
+        // Row 2: how to look at the results
+        if let Some(arena) = &self.arena {
+            let largest_n = self.insights.largest_files.len();
+            let reclaimable: u64 = self
+                .insights
+                .groups
+                .iter()
+                .filter(|g| g.category.deletable())
+                .map(|g| insights::live_total(arena, &g.items, self.use_allocated_size).0)
+                .sum();
+            ui.add_space(2.0);
+            ui.horizontal(|ui| {
+                let not_searching = !self.searching();
+
+                for (view, label, tip) in [
+                    (View::Tree, "Folders".to_string(), "Browse the folder tree (Ctrl+1)".to_string()),
+                    (
+                        View::Largest,
+                        "Largest files".to_string(),
+                        format!("The {} largest files anywhere in this scan (Ctrl+2)", format_count(largest_n as u64)),
+                    ),
+                    (
+                        View::Cleanup,
+                        if reclaimable > 0 {
+                            format!("Cleanup · {}", format_bytes(reclaimable))
+                        } else {
+                            "Cleanup".to_string()
+                        },
+                        "Caches, temp files, dumps and leftovers that are usually safe to remove (Ctrl+3)".to_string(),
+                    ),
+                ] {
+                    if ui
+                        .selectable_label(not_searching && self.view == view, label)
+                        .on_hover_text(tip)
+                        .clicked()
+                    {
+                        actions.push(Action::SetView(view));
                     }
                 }
 
                 ui.separator();
+                ui.label(RichText::new("Size:").color(TEXT_DIM));
                 if ui
-                    .selectable_label(self.use_allocated_size, "💾 Physical Allocated")
-                    .on_hover_text(
-                        "True disk clusters consumed (exposes NTFS compression, sparse & cloud files)",
-                    )
+                    .selectable_label(self.use_allocated_size, "Allocated")
+                    .on_hover_text("Space actually used on disk. Compressed, sparse and cloud-only files count for what they really occupy.")
                     .clicked()
                 {
                     self.use_allocated_size = true;
                     self.invalidate_treemap();
                 }
                 if ui
-                    .selectable_label(!self.use_allocated_size, "📄 Logical Size")
+                    .selectable_label(!self.use_allocated_size, "Logical")
+                    .on_hover_text("File sizes as reported to programs, regardless of how they're stored.")
                     .clicked()
                 {
                     self.use_allocated_size = false;
@@ -679,393 +1281,735 @@ impl eframe::App for OmniTreeApp {
                 }
 
                 ui.separator();
-                ui.label("🔍");
+                let search_w = (ui.available_width() - 170.0).clamp(120.0, 340.0);
                 let search_resp = ui.add(
                     egui::TextEdit::singleline(&mut self.search_query)
                         .id(egui::Id::new(SEARCH_BOX_ID))
-                        .hint_text("Instant filter (e.g. .vhdx, node_modules, .mp4)... (Ctrl+F)")
-                        .desired_width(220.0),
+                        .hint_text("🔍 Search names (Ctrl+F)")
+                        .desired_width(search_w),
                 );
                 if search_resp.changed() {
-                    if let Some(arena) = &self.arena {
-                        self.search_results = arena.search(&self.search_query, 5_000);
-                    }
+                    self.refresh_search();
                     self.rebuild_visible_rows();
+                    self.scroll_request = Some(ScrollRequest::Center(0));
                 }
-                if !self.search_query.is_empty() && ui.small_button("✖").clicked() {
-                    self.search_query.clear();
-                    self.search_results.clear();
-                    self.rebuild_visible_rows();
-                }
-
-                if self.arena.is_some() && ui.button("📊 Export CSV").clicked() {
-                    self.export_csv();
+                if !self.search_query.is_empty()
+                    && ui.small_button("✖").on_hover_text("Clear search (Esc)").clicked()
+                {
+                    actions.push(Action::ClearSearch);
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("ℹ").on_hover_text("About & updates").clicked() {
-                        self.show_update_window = true;
-                    }
-                    if let UpdateState::Available(info) = &self.update_state {
-                        let label = format!("⬆ Update to {}", info.version_label);
-                        if ui
-                            .button(RichText::new(label).color(Color32::from_rgb(120, 220, 140)))
-                            .clicked()
-                        {
-                            self.show_update_window = true;
-                        }
+                    let tip = if self.is_flat() {
+                        "Save the current list as CSV"
+                    } else {
+                        "Save the contents of the treemap's current folder as CSV"
+                    };
+                    if ui.button("📊 Export CSV").on_hover_text(tip).clicked() {
+                        self.export_csv();
                     }
                 });
             });
-            ui.add_space(4.0);
-        });
+        }
+        ui.add_space(4.0);
+        self.apply(actions);
+    }
 
-        // 2. Status Bar
-        Panel::bottom("status_bar").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                if let Some(prog) = &self.scan_progress {
-                    let count = prog.scanned_items.load(Ordering::Relaxed);
-                    ui.spinner();
-                    ui.label(format!("Scanning... {} items processed", count));
-                } else {
-                    ui.label(&self.status_msg);
-                }
+    fn render_status_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(
+                    RichText::new("© 2026 Chirag Ganguli • GPL-3.0")
+                        .small()
+                        .color(TEXT_DIM),
+                );
                 if let Some((total, free)) = self.volume_space {
                     ui.separator();
                     let used = total.saturating_sub(free);
-                    ui.label(format!(
-                        "Volume: {} used of {} ({} free)",
+                    let frac = used as f32 / total.max(1) as f32;
+                    ui.label(
+                        RichText::new(format!("{} free of {}", format_bytes(free), format_bytes(total)))
+                            .small(),
+                    );
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .desired_width(70.0)
+                            .desired_height(8.0)
+                            .fill(if frac > 0.9 { Color32::from_rgb(220, 90, 80) } else { BAR_FILL }),
+                    )
+                    .on_hover_text(format!(
+                        "{} used ({:.0}%)",
                         format_bytes(used),
-                        format_bytes(total),
-                        format_bytes(free)
+                        frac * 100.0
                     ));
                 }
-                if let (Some(arena), Some(sel)) = (&self.arena, self.selected_node) {
-                    ui.separator();
-                    ui.label(
-                        RichText::new(arena.full_path(sel).to_string_lossy())
-                            .monospace()
-                            .color(Color32::LIGHT_GRAY),
-                    );
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.small("OmniTree \u{00A9} 2026 Chirag Ganguli \u{2022} Licensed under GPL-3.0");
-                });
-            });
-        });
-
-        // 3. Right Extension Breakdown Panel
-        if self.arena.is_some() {
-            Panel::right("ext_panel")
-                .resizable(true)
-                .default_size(235.0)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.strong("File Types");
-                        if self.highlighted_ext.is_some()
-                            && ui.small_button("Clear Filter").clicked()
-                        {
-                            self.highlighted_ext = None;
+                ui.separator();
+                // Everything left of here gets whatever width remains and truncates.
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    if let Some(prog) = &self.scan_progress {
+                        ui.spinner();
+                        let elapsed = self
+                            .scan_started
+                            .map(|t| format_duration_ms(t.elapsed().as_millis()))
+                            .unwrap_or_default();
+                        ui.add(
+                            egui::Label::new(format!(
+                                "Scanning {} • {} items • {}",
+                                self.scan_label,
+                                format_count(prog.scanned_items.load(Ordering::Relaxed)),
+                                elapsed
+                            ))
+                            .truncate(),
+                        );
+                    } else {
+                        if self.trash_rx.is_some() {
+                            ui.spinner();
                         }
-                    });
-                    ui.separator();
-
-                    if let Some(arena) = &self.arena {
-                        let mut sorted_exts: Vec<(u16, &ExtStat)> = arena
-                            .ext_stats
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, s)| s.count > 0)
-                            .map(|(i, s)| (i as u16, s))
-                            .collect();
-                        sorted_exts
-                            .sort_unstable_by(|a, b| b.1.allocated_bytes.cmp(&a.1.allocated_bytes));
-
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                            for (ext_id, stat) in sorted_exts.into_iter().take(120) {
-                                let is_sel = self.highlighted_ext == Some(ext_id);
-                                ui.horizontal(|ui| {
-                                    let (swatch, _) = ui
-                                        .allocate_exact_size(Vec2::new(12.0, 12.0), Sense::hover());
-                                    ui.painter().rect_filled(
-                                        swatch,
-                                        2.0,
-                                        Color32::from_rgb(
-                                            stat.color[0],
-                                            stat.color[1],
-                                            stat.color[2],
-                                        ),
-                                    );
-                                    let label = format!(
-                                        "{:<9} {:>9}",
-                                        stat.ext,
-                                        format_bytes(stat.allocated_bytes)
-                                    );
-                                    if ui
-                                        .selectable_label(is_sel, RichText::new(label).monospace())
-                                        .clicked()
-                                    {
-                                        self.highlighted_ext =
-                                            if is_sel { None } else { Some(ext_id) };
-                                    }
-                                });
-                            }
-                        });
+                        ui.add(egui::Label::new(self.status_msg.as_str()).truncate())
+                            .on_hover_text(self.status_msg.as_str());
                     }
                 });
-        }
-
-        // 4. Bottom Interactive Cushioned Treemap Panel
-        if self.arena.is_some() {
-            Panel::bottom("treemap_panel")
-                .resizable(true)
-                .default_size(310.0)
-                .min_size(140.0)
-                .show(ui, |ui| {
-                    self.render_treemap_panel(ui);
-                });
-        }
-
-        self.show_delete_confirmation(ui.ctx());
-        self.render_update_window(ui.ctx());
-
-        // 5. Central Virtualized Tree Table
-        egui::CentralPanel::default().show(ui, |ui| {
-            self.render_tree_table(ui);
+            });
         });
     }
-}
 
-impl OmniTreeApp {
-    fn render_tree_table(&mut self, ui: &mut egui::Ui) {
-        let Some(arena_ref) = &self.arena else {
-            ui.centered_and_justified(|ui| {
+    fn render_welcome(&mut self, ui: &mut egui::Ui) {
+        let mut scan_selected = false;
+        let mut browse = false;
+        let mut cancel = false;
+        ui.vertical_centered(|ui| {
+            ui.add_space((ui.available_height() * 0.22).max(20.0));
+            if let Some(prog) = &self.scan_progress {
+                ui.add(egui::Spinner::new().size(36.0));
+                ui.add_space(10.0);
+                ui.label(RichText::new(format!("Scanning {}", self.scan_label)).size(18.0).strong());
+                let elapsed = self
+                    .scan_started
+                    .map(|t| format_duration_ms(t.elapsed().as_millis()))
+                    .unwrap_or_default();
                 ui.label(
-                    RichText::new("Select a volume above and click 🚀 Scan Now.\n(Tip: Run as Administrator on Windows for 1-second raw NTFS $MFT speed)")
-                        .size(16.0)
-                        .color(Color32::GRAY),
+                    RichText::new(format!(
+                        "{} items • {}",
+                        format_count(prog.scanned_items.load(Ordering::Relaxed)),
+                        elapsed
+                    ))
+                    .color(TEXT_DIM),
                 );
-            });
-            return;
-        };
-
-        let root_total = if self.use_allocated_size {
-            arena_ref.nodes[0].allocated_size.max(1)
-        } else {
-            arena_ref.nodes[0].logical_size.max(1)
-        };
-
-        // Table Header
-        ui.horizontal(|ui| {
-            ui.strong(format!("{:<48}", "Name"));
-            ui.strong(format!("{:>14}", "% Drive"));
-            ui.strong(format!("{:>13}", "Allocated"));
-            ui.strong(format!("{:>13}", "Logical"));
-            ui.strong(format!("{:>11}", "Files"));
-        });
-        ui.separator();
-
-        let mut toggle_dir: Option<NodeId> = None;
-        let mut delete_target: Option<NodeId> = None;
-        let mut zoom_target: Option<NodeId> = None;
-
-        let row_height = 22.0;
-        let total_rows = self.visible_rows.len();
-
-        let mut scroll = egui::ScrollArea::vertical().auto_shrink([false, false]);
-        if let Some(idx) = self.scroll_to_row.take() {
-            let stride = row_height + ui.spacing().item_spacing.y;
-            scroll = scroll.vertical_scroll_offset((idx as f32 * stride - 3.0 * stride).max(0.0));
-        }
-        let in_search = !self.search_query.trim().is_empty();
-        scroll
-            .show_rows(ui, row_height, total_rows, |ui, row_range| {
-                let Some(arena) = &self.arena else { return };
-
-                for row_idx in row_range {
-                    let vrow = &self.visible_rows[row_idx];
-                    let id = vrow.node_id;
-                    let node = arena.nodes[id as usize];
-                    let is_selected = self.selected_node == Some(id);
-
-                    let metric = if self.use_allocated_size {
-                        node.allocated_size
-                    } else {
-                        node.logical_size
-                    };
-                    let pct = (metric as f64 / root_total as f64 * 100.0).clamp(0.0, 100.0);
-
-                    let (row_rect, resp) = ui.allocate_exact_size(
-                        Vec2::new(ui.available_width(), row_height),
-                        Sense::click(),
-                    );
-
-                    if is_selected {
-                        ui.painter().rect_filled(
-                            row_rect,
-                            2.0,
-                            Color32::from_rgba_unmultiplied(65, 130, 215, 70),
-                        );
-                    } else if resp.hovered() {
-                        ui.painter().rect_filled(
-                            row_rect,
-                            2.0,
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 14),
-                        );
-                    }
-
-                    // Inline visual percentage bar behind Name column
-                    let bar_max_w = 280.0;
-                    let bar_w = bar_max_w * (pct as f32 / 100.0);
-                    let bar_rect = Rect::from_min_size(
-                        Pos2::new(row_rect.min.x + 4.0, row_rect.min.y + 2.0),
-                        Vec2::new(bar_w, row_height - 4.0),
-                    );
-                    ui.painter().rect_filled(
-                        bar_rect,
-                        2.0,
-                        Color32::from_rgba_unmultiplied(55, 160, 240, 42),
-                    );
-
-                    let indent = (vrow.depth as f32) * 16.0;
-                    let icon = if node.is_dir() {
-                        if self.expanded_dirs.contains(&id) {
-                            "📂"
-                        } else {
-                            "📁"
-                        }
-                    } else {
-                        "📄"
-                    };
-
-                    let name_text = if in_search {
-                        let parent = arena.nodes[id as usize].parent;
-                        let location = if parent == crate::arena::INVALID_NODE {
-                            String::new()
-                        } else {
-                            arena.full_path(parent).to_string_lossy().into_owned()
-                        };
-                        format!("{} {}   —  {}", icon, arena.node_name(id), location)
-                    } else {
-                        format!("{} {}", icon, arena.node_name(id))
-                    };
-                    ui.painter().text(
-                        Pos2::new(row_rect.min.x + 8.0 + indent, row_rect.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        name_text,
-                        egui::FontId::proportional(13.5),
-                        Color32::from_gray(235),
-                    );
-
-                    // Right-aligned numeric telemetry columns
-                    let right_x = row_rect.max.x - 12.0;
-                    let stats_str = format!(
-                        "{:>6.2}%   {:>11}   {:>11}   {:>10}",
-                        pct,
-                        format_bytes(node.allocated_size),
-                        format_bytes(node.logical_size),
-                        node.file_count
-                    );
-                    ui.painter().text(
-                        Pos2::new(right_x, row_rect.center().y),
-                        egui::Align2::RIGHT_CENTER,
-                        stats_str,
-                        egui::FontId::monospace(12.5),
-                        Color32::from_gray(200),
-                    );
-
-                    if resp.clicked() {
-                        self.selected_node = Some(id);
-                        if node.is_dir() {
-                            toggle_dir = Some(id);
-                        }
-                    }
-                    if resp.double_clicked() && node.is_dir() {
-                        zoom_target = Some(id);
-                    }
-
-                    // Context Menu: Reveal, Zoom, Move to Trash
-                    resp.context_menu(|ui| {
-                        let path = arena.full_path(id);
-                        if ui.button("↗ Open").clicked() {
-                            open_in_os(&path);
-                            ui.close();
-                        }
-                        if ui.button("📂 Reveal in Explorer / Finder").clicked() {
-                            reveal_in_os(&path);
-                            ui.close();
-                        }
-                        if node.is_dir() && ui.button("🔍 Zoom Treemap Here").clicked() {
-                            zoom_target = Some(id);
-                            ui.close();
-                        }
-                        if ui.button("📋 Copy Full Path").clicked() {
-                            ui.ctx().copy_text(path.to_string_lossy().into_owned());
-                            ui.close();
-                        }
-                        if id != 0 {
-                            ui.separator();
-                            if ui
-                                .button(
-                                    RichText::new("🗑 Move to Trash / Recycle Bin")
-                                        .color(Color32::LIGHT_RED),
-                                )
-                                .clicked()
-                            {
-                                delete_target = Some(id);
-                                ui.close();
-                            }
-                        }
-                    });
+                ui.add_space(10.0);
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+                return;
+            }
+            ui.label(RichText::new("See what's using your disk space").size(22.0).strong());
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Pick a drive in the toolbar, or scan a single folder.").color(TEXT_DIM),
+            );
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                // Center the two buttons
+                let w = 360.0;
+                ui.add_space(((ui.available_width() - w) / 2.0).max(0.0));
+                let drive = self.selected_target.display().to_string();
+                let drive = elide_end(&drive, 120.0, |s| text_width(ui.painter(), s, &FontId::proportional(14.0)));
+                let scan_button = egui::Button::new(RichText::new(format!("▶ Scan {}", drive)).strong())
+                    .min_size(Vec2::new(170.0, 32.0));
+                if ui
+                    .add(scan_button)
+                    .clicked()
+                {
+                    scan_selected = true;
+                }
+                if ui
+                    .add(egui::Button::new("Scan folder…").min_size(Vec2::new(170.0, 32.0)))
+                    .clicked()
+                {
+                    browse = true;
                 }
             });
-
-        if let Some(dir_id) = toggle_dir {
-            if !self.expanded_dirs.remove(&dir_id) {
-                self.expanded_dirs.insert(dir_id);
+            if !self.status_msg.is_empty() && self.status_msg.starts_with("Scan") && self.status_msg != "Select a drive or folder and click Scan." {
+                ui.add_space(10.0);
+                ui.label(RichText::new(&self.status_msg).color(Color32::LIGHT_RED));
             }
-            self.rebuild_visible_rows();
+            ui.add_space(18.0);
+            #[cfg(windows)]
+            ui.label(
+                RichText::new("Tip: run OmniTree as Administrator to read the NTFS Master File Table directly. It's much faster on large drives.")
+                    .small()
+                    .color(TEXT_DIM),
+            );
+            #[cfg(target_os = "macos")]
+            ui.label(
+                RichText::new("Tip: grant Full Disk Access in System Settings › Privacy & Security to include protected folders.")
+                    .small()
+                    .color(TEXT_DIM),
+            );
+        });
+        if cancel {
+            self.cancel_scan();
+        }
+        if scan_selected {
+            let t = self.selected_target.clone();
+            self.start_scan(t);
+        }
+        if browse {
+            if let Some(folder) = rfd::FileDialog::new().pick_folder() {
+                self.start_scan(folder);
+            }
+        }
+    }
+
+    fn render_main(&mut self, ui: &mut egui::Ui) {
+        let mut actions = Vec::new();
+        self.render_view_banner(ui, &mut actions);
+        self.render_table(ui, &mut actions);
+        self.render_selection_bar(ui, &mut actions);
+        self.apply(actions);
+    }
+
+    /// One line (or the category picker) above the table explaining what it shows.
+    fn render_view_banner(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let Some(arena) = &self.arena else { return };
+        if self.searching() {
+            ui.horizontal(|ui| {
+                let shown = self.search_results.len();
+                let text = if self.search_total == 0 {
+                    format!("No names contain “{}”.", self.search_query.trim())
+                } else if self.search_total > shown {
+                    format!(
+                        "Largest {} of {} matches for “{}”",
+                        format_count(shown as u64),
+                        format_count(self.search_total as u64),
+                        self.search_query.trim()
+                    )
+                } else {
+                    format!(
+                        "{} matches for “{}”",
+                        format_count(self.search_total as u64),
+                        self.search_query.trim()
+                    )
+                };
+                ui.add(egui::Label::new(RichText::new(text).strong()).truncate());
+                ui.label(RichText::new("Double-click a result to show it in the folder tree.").small().color(TEXT_DIM));
+            });
+            ui.add_space(2.0);
+            return;
+        }
+        match self.view {
+            View::Tree => {}
+            View::Largest => {
+                ui.label(
+                    RichText::new(format!(
+                        "The {} largest files in this scan, wherever they are. Double-click one to show it in the folder tree.",
+                        format_count(self.insights.largest_files.len() as u64)
+                    ))
+                    .color(TEXT_DIM),
+                );
+                ui.add_space(2.0);
+            }
+            View::Cleanup => {
+                if self.insights.groups.is_empty() {
+                    ui.label(RichText::new("No cleanup suggestions in this scan.").color(TEXT_DIM));
+                    return;
+                }
+                ui.horizontal_wrapped(|ui| {
+                    for g in &self.insights.groups {
+                        let (bytes, count) = insights::live_total(arena, &g.items, self.use_allocated_size);
+                        if count == 0 {
+                            continue;
+                        }
+                        let label = format!("{}  {}", g.category.label(), format_bytes(bytes));
+                        let mut text = RichText::new(label);
+                        if !g.category.deletable() {
+                            text = text.color(TEXT_DIM);
+                        }
+                        if ui
+                            .selectable_label(self.cleanup_category == Some(g.category), text)
+                            .on_hover_text(format!("{} item(s)", format_count(count as u64)))
+                            .clicked()
+                        {
+                            actions.push(Action::SetCategory(g.category));
+                        }
+                    }
+                });
+                if let Some(c) = self.cleanup_category {
+                    let mut text = RichText::new(c.description()).color(TEXT_DIM);
+                    if !c.deletable() {
+                        text = RichText::new(format!("⚠ {}", c.description())).color(Color32::from_rgb(230, 180, 90));
+                    }
+                    ui.add(egui::Label::new(text).wrap());
+                }
+                ui.add_space(2.0);
+            }
+        }
+    }
+
+    fn render_table(&mut self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let scroll_request = self.scroll_request.take();
+        let Some(arena) = &self.arena else { return };
+        let flat = self.is_flat();
+
+        let total_rect = ui.available_rect_before_wrap();
+        let cols = Columns::layout(total_rect.min.x, total_rect.max.x);
+
+        // Header
+        let (header_rect, _) = ui.allocate_exact_size(Vec2::new(total_rect.width(), HEADER_H), Sense::hover());
+        {
+            let painter = ui.painter();
+            painter.line_segment(
+                [header_rect.left_bottom(), header_rect.right_bottom()],
+                Stroke::new(1.0, Color32::from_gray(60)),
+            );
+            let mut header = |key: Option<SortKey>, label: &str, (x0, x1): (f32, f32), right: bool, tip: &str| {
+                let cell = Rect::from_x_y_ranges(x0..=x1, header_rect.y_range());
+                let resp = ui
+                    .interact(cell, ui.id().with(("hdr", label)), Sense::click())
+                    .on_hover_text(tip);
+                let active = key == Some(self.sort.key);
+                let color = if active || resp.hovered() { TEXT } else { TEXT_DIM };
+                let font = FontId::proportional(13.0);
+                let w = text_width(painter, label, &font);
+                let tx = if right { x1 - w - if active { 12.0 } else { 0.0 } } else { x0 };
+                painter.text(Pos2::new(tx, cell.center().y), egui::Align2::LEFT_CENTER, label, font, color);
+                if active {
+                    let ax = if right { x1 - 5.0 } else { x0 + w + 8.0 };
+                    paint_triangle(painter, Pos2::new(ax, cell.center().y), 4.0, if self.sort.descending { Dir::Down } else { Dir::Up }, TEXT);
+                }
+                if resp.clicked() {
+                    let k = key.unwrap_or(if self.use_allocated_size { SortKey::Allocated } else { SortKey::Logical });
+                    actions.push(Action::Sort(k));
+                }
+            };
+            header(Some(SortKey::Name), "Name", cols.name, false, "Sort by name (folders first)");
+            if let Some(c) = cols.share {
+                header(
+                    None,
+                    "Share",
+                    c,
+                    true,
+                    "Share of the scanned total, by the size type selected in the toolbar",
+                );
+            }
+            header(Some(SortKey::Allocated), "Allocated", cols.allocated, true, "Space used on disk");
+            if let Some(c) = cols.logical {
+                header(Some(SortKey::Logical), "Logical", c, true, "File size as reported to programs");
+            }
+            if let Some(c) = cols.files {
+                header(Some(SortKey::Files), "Files", c, true, "Number of files inside");
+            }
         }
 
-        if let Some(z_id) = zoom_target {
-            self.treemap_root = z_id;
-            self.expanded_dirs.insert(z_id);
-            self.invalidate_treemap();
-            self.rebuild_visible_rows();
+        if self.visible_rows.is_empty() {
+            ui.add_space(20.0);
+            ui.vertical_centered(|ui| {
+                let msg = if self.searching() {
+                    "Nothing matches your search."
+                } else if self.view == View::Cleanup {
+                    "Pick a category above."
+                } else {
+                    "Nothing to show."
+                };
+                ui.label(RichText::new(msg).color(TEXT_DIM));
+            });
+            ui.add_space((ui.available_height() - SELECTION_BAR_H).max(0.0));
+            return;
         }
 
-        if let Some(del_id) = delete_target {
-            self.pending_delete = Some(del_id);
+        let root_total = if self.use_allocated_size {
+            arena.nodes[0].allocated_size.max(1)
+        } else {
+            arena.nodes[0].logical_size.max(1)
+        };
+        let stride = ROW_H + ui.spacing().item_spacing.y;
+        let table_h = (ui.available_height() - SELECTION_BAR_H).max(ROW_H * 3.0);
+        let salt = (if self.searching() { None } else { Some(self.view) }, "table");
+        let mut scroll = egui::ScrollArea::vertical()
+            .id_salt(salt)
+            .auto_shrink([false, false])
+            .max_height(table_h);
+        if let Some(req) = scroll_request {
+            let (off, vh) = (self.last_scroll_offset, self.last_viewport_h.max(stride));
+            let target = match req {
+                ScrollRequest::Center(i) => i as f32 * stride - vh / 2.0 + stride / 2.0,
+                ScrollRequest::Reveal(i) => {
+                    let top = i as f32 * stride;
+                    if top < off {
+                        top
+                    } else if top + stride > off + vh {
+                        top + stride - vh
+                    } else {
+                        off
+                    }
+                }
+            };
+            scroll = scroll.vertical_scroll_offset(target.max(0.0));
         }
+
+        let name_font = FontId::proportional(13.5);
+        let num_font = FontId::monospace(12.5);
+        let total_rows = self.visible_rows.len();
+        let output = scroll.show_rows(ui, ROW_H, total_rows, |ui, range| {
+            for row_idx in range {
+                let vrow = &self.visible_rows[row_idx];
+                let id = vrow.node_id;
+                let node = arena.nodes[id as usize];
+                let is_selected = self.selected_node == Some(id);
+                let (row_rect, resp) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), Sense::click());
+                let painter = ui.painter_at(row_rect);
+
+                if is_selected {
+                    painter.rect_filled(row_rect, 3.0, SELECTED_BG);
+                } else if resp.hovered() {
+                    painter.rect_filled(row_rect, 3.0, HOVER_BG);
+                }
+                let cy = row_rect.center().y;
+
+                // --- Name cell ---
+                let name_clip = Rect::from_x_y_ranges(cols.name.0..=cols.name.1, row_rect.y_range());
+                let name_painter = painter.with_clip_rect(name_clip);
+                let mut x = cols.name.0 + if flat { 0.0 } else { vrow.depth as f32 * INDENT };
+                let mut chevron_rect = None;
+                if !flat {
+                    if node.is_dir() && !arena.children(id).is_empty() {
+                        let expanded = self.expanded_dirs.contains(&id);
+                        let r = Rect::from_center_size(Pos2::new(x + 7.0, cy), Vec2::splat(16.0));
+                        paint_triangle(&name_painter, r.center(), 4.0, if expanded { Dir::Down } else { Dir::Right }, TEXT_DIM);
+                        chevron_rect = Some(r);
+                    }
+                    x += 16.0;
+                }
+                let icon_rect = Rect::from_center_size(Pos2::new(x + 8.0, cy), Vec2::new(16.0, 14.0));
+                if node.is_dir() {
+                    paint_folder_icon(&name_painter, icon_rect, !flat && self.expanded_dirs.contains(&id));
+                } else {
+                    paint_file_icon(&name_painter, icon_rect);
+                }
+                x += 22.0;
+                let available = (cols.name.1 - x).max(0.0);
+                let name = arena.node_name(id);
+                let measure = |s: &str| text_width(&painter, s, &name_font);
+                if flat {
+                    // Name first, then the folder it lives in, dimmed and shortened in the middle.
+                    let location = if node.parent == INVALID_NODE {
+                        String::new()
+                    } else {
+                        arena.full_path(node.parent).to_string_lossy().into_owned()
+                    };
+                    let name_w = measure(name).min(available * 0.6);
+                    let shown_name = elide_end(name, name_w.max(available * 0.25).min(available), measure);
+                    let shown_w = measure(&shown_name);
+                    name_painter.text(Pos2::new(x, cy), egui::Align2::LEFT_CENTER, &shown_name, name_font.clone(), TEXT);
+                    let loc_x = x + shown_w + 12.0;
+                    let loc_w = cols.name.1 - loc_x;
+                    if loc_w > 30.0 && !location.is_empty() {
+                        let loc_font = FontId::proportional(12.5);
+                        let shown_loc = elide_middle(&location, loc_w, |s| text_width(&painter, s, &loc_font));
+                        name_painter.text(Pos2::new(loc_x, cy), egui::Align2::LEFT_CENTER, shown_loc, loc_font, TEXT_DIM);
+                    }
+                } else {
+                    let shown = elide_end(name, available, measure);
+                    name_painter.text(Pos2::new(x, cy), egui::Align2::LEFT_CENTER, shown, name_font.clone(), TEXT);
+                }
+
+                // --- Share cell: bar + percentage ---
+                let metric = if self.use_allocated_size { node.allocated_size } else { node.logical_size };
+                let pct = metric as f64 / root_total as f64 * 100.0;
+                if let Some((s0, s1)) = cols.share {
+                    if s1 - s0 > 90.0 {
+                        let bar = Rect::from_min_max(Pos2::new(s0, cy - 4.0), Pos2::new(s1 - 52.0, cy + 4.0));
+                        painter.rect_filled(bar, 2.0, BAR_TRACK);
+                        let fill_w = (bar.width() * (pct as f32 / 100.0)).clamp(0.0, bar.width());
+                        if fill_w > 0.5 {
+                            painter.rect_filled(Rect::from_min_size(bar.min, Vec2::new(fill_w.max(2.0), bar.height())), 2.0, BAR_FILL);
+                        }
+                    }
+                    painter.text(Pos2::new(s1, cy), egui::Align2::RIGHT_CENTER, format_pct(pct), num_font.clone(), TEXT_NUM);
+                }
+
+                // --- Size & count cells ---
+                painter.text(Pos2::new(cols.allocated.1, cy), egui::Align2::RIGHT_CENTER, format_bytes(node.allocated_size), num_font.clone(), TEXT_NUM);
+                if let Some((_, l1)) = cols.logical {
+                    painter.text(Pos2::new(l1, cy), egui::Align2::RIGHT_CENTER, format_bytes(node.logical_size), num_font.clone(), TEXT_NUM);
+                }
+                if let (true, Some((_, f1))) = (node.is_dir(), cols.files) {
+                    painter.text(Pos2::new(f1, cy), egui::Align2::RIGHT_CENTER, format_count(node.file_count as u64), num_font.clone(), TEXT_NUM);
+                }
+
+                // --- Interaction ---
+                let chevron_clicked = chevron_rect
+                    .map(|r| ui.interact(r, ui.id().with(("chev", id)), Sense::click()).clicked())
+                    .unwrap_or(false);
+                if chevron_clicked {
+                    actions.push(Action::Toggle(id));
+                    actions.push(Action::Select(id));
+                } else if resp.double_clicked() {
+                    if flat {
+                        actions.push(Action::ShowInTree(id));
+                    } else if node.is_dir() {
+                        actions.push(Action::Toggle(id));
+                        actions.push(Action::Zoom(id));
+                    }
+                } else if resp.clicked() {
+                    actions.push(Action::Select(id));
+                }
+
+                let protected = self.is_protected(id);
+                let resp = resp.on_hover_ui_at_pointer(|ui| {
+                    ui.set_max_width(520.0);
+                    ui.add(egui::Label::new(RichText::new(arena.full_path(id).to_string_lossy()).monospace()).wrap());
+                    let mut line = format!(
+                        "Allocated {} • Logical {}",
+                        format_bytes(node.allocated_size),
+                        format_bytes(node.logical_size)
+                    );
+                    if node.is_dir() {
+                        line.push_str(&format!(" • {} files", format_count(node.file_count as u64)));
+                    }
+                    ui.label(line);
+                });
+                resp.context_menu(|ui| {
+                    let path = arena.full_path(id);
+                    if ui.button("Open").clicked() {
+                        open_in_os(&path);
+                        ui.close();
+                    }
+                    if ui.button(REVEAL_LABEL).clicked() {
+                        reveal_in_os(&path);
+                        ui.close();
+                    }
+                    if flat && ui.button("Show in folder tree").clicked() {
+                        actions.push(Action::ShowInTree(id));
+                        ui.close();
+                    }
+                    if ui.button("Focus treemap here").clicked() {
+                        actions.push(Action::Zoom(id));
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Copy full path").clicked() {
+                        ui.ctx().copy_text(path.to_string_lossy().into_owned());
+                        ui.close();
+                    }
+                    if ui.button("Copy name").clicked() {
+                        ui.ctx().copy_text(arena.node_name(id).to_string());
+                        ui.close();
+                    }
+                    if id != 0 {
+                        ui.separator();
+                        let trash = ui.add_enabled(
+                            !protected,
+                            egui::Button::new(RichText::new(TRASH_LABEL).color(Color32::LIGHT_RED)),
+                        );
+                        let trash = if protected {
+                            trash.on_disabled_hover_text("Clean this up through Windows or macOS instead")
+                        } else {
+                            trash
+                        };
+                        if trash.clicked() {
+                            actions.push(Action::Select(id));
+                            actions.push(Action::Trash(id));
+                            ui.close();
+                        }
+                    }
+                });
+            }
+        });
+        self.last_scroll_offset = output.state.offset.y;
+        self.last_viewport_h = output.inner_rect.height();
+    }
+
+    /// Details and quick actions for the selected item, so they don't depend on
+    /// discovering the right-click menu.
+    fn render_selection_bar(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let Some(arena) = &self.arena else { return };
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), SELECTION_BAR_H), Sense::hover());
+        ui.painter().line_segment([rect.left_top(), rect.right_top()], Stroke::new(1.0, Color32::from_gray(55)));
+        let Some(id) = self.selected_node.filter(|&s| !arena.nodes[s as usize].is_deleted()) else {
+            return;
+        };
+        let node = arena.nodes[id as usize];
+        let path = arena.full_path(id);
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(rect.shrink2(Vec2::new(4.0, 3.0)))
+                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+        );
+        let ui = &mut child;
+        let protected = self.is_protected(id);
+        if id != 0 {
+            let b = ui.add_enabled(
+                !protected && self.trash_rx.is_none(),
+                egui::Button::new(RichText::new("Move to Trash").color(Color32::LIGHT_RED)).small(),
+            );
+            if b.on_hover_text("Move to the Recycle Bin / Trash (Delete)").clicked() {
+                actions.push(Action::Trash(id));
+            }
+        }
+        if ui.small_button("Copy path").clicked() {
+            ui.ctx().copy_text(path.to_string_lossy().into_owned());
+        }
+        if ui.small_button("Reveal").on_hover_text(REVEAL_LABEL).clicked() {
+            reveal_in_os(&path);
+        }
+        if self.is_flat() && ui.small_button("Show in tree").clicked() {
+            actions.push(Action::ShowInTree(id));
+        }
+        let mut detail = format_bytes(if self.use_allocated_size { node.allocated_size } else { node.logical_size });
+        if node.is_dir() {
+            detail.push_str(&format!(" • {} files", format_count(node.file_count as u64)));
+        }
+        // Drop the size, then the path, when the window is too narrow for them.
+        let detail_font = FontId::monospace(12.5);
+        // Space left of the buttons laid out so far (right-to-left, so measure from the
+        // left edge of what's been placed).
+        let bar_left = rect.min.x + 4.0;
+        let room_left = |ui: &egui::Ui| ui.min_rect().min.x - bar_left;
+        if room_left(ui) > text_width(ui.painter(), &detail, &detail_font) + 120.0 {
+            ui.label(RichText::new(detail).font(detail_font).color(TEXT_NUM));
+            ui.separator();
+        }
+        // Remaining width: the path, shortened in the middle so the file name stays visible.
+        let font = FontId::monospace(12.0);
+        let full = path.to_string_lossy().into_owned();
+        let room = room_left(ui) - 12.0;
+        if room > 60.0 {
+            let shown = elide_middle(&full, room, |s| text_width(ui.painter(), s, &font));
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.label(RichText::new(shown).font(font.clone()).color(TEXT))
+                    .on_hover_text(full);
+            });
+        }
+    }
+
+    fn render_ext_panel(&mut self, ui: &mut egui::Ui) {
+        let mut actions = Vec::new();
+        ui.horizontal(|ui| {
+            ui.strong("File types");
+            if self.highlighted_ext.is_some() && ui.small_button("Clear").on_hover_text("Stop highlighting").clicked() {
+                actions.push(Action::HighlightExt(None));
+            }
+        });
+        ui.label(RichText::new("Click a type to highlight it in the treemap.").small().color(TEXT_DIM));
+        ui.separator();
+
+        if let Some(arena) = &self.arena {
+            let allocated = self.use_allocated_size;
+            let mut sorted: Vec<(u16, &ExtStat)> = arena
+                .ext_stats
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| s.count > 0)
+                .map(|(i, s)| (i as u16, s))
+                .collect();
+            let bytes = |s: &ExtStat| if allocated { s.allocated_bytes } else { s.logical_bytes };
+            sorted.sort_unstable_by_key(|(_, s)| std::cmp::Reverse(bytes(s)));
+            let total = sorted.len();
+            let font = FontId::proportional(13.0);
+            let num_font = FontId::monospace(12.0);
+
+            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+                for (ext_id, stat) in sorted.iter().take(200) {
+                    let is_sel = self.highlighted_ext == Some(*ext_id);
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 20.0), Sense::click());
+                    let painter = ui.painter_at(rect);
+                    if is_sel {
+                        painter.rect_filled(rect, 3.0, SELECTED_BG);
+                    } else if resp.hovered() {
+                        painter.rect_filled(rect, 3.0, HOVER_BG);
+                    }
+                    let cy = rect.center().y;
+                    let swatch = Rect::from_center_size(Pos2::new(rect.min.x + 10.0, cy), Vec2::splat(11.0));
+                    painter.rect_filled(swatch, 2.0, Color32::from_rgb(stat.color[0], stat.color[1], stat.color[2]));
+                    let size_text = format_bytes(bytes(stat));
+                    let size_w = text_width(&painter, &size_text, &num_font);
+                    painter.text(Pos2::new(rect.max.x - 4.0, cy), egui::Align2::RIGHT_CENTER, &size_text, num_font.clone(), TEXT_NUM);
+                    let name_x = rect.min.x + 22.0;
+                    let name_w = rect.max.x - 4.0 - size_w - 8.0 - name_x;
+                    let shown = elide_end(&stat.ext, name_w, |s| text_width(&painter, s, &font));
+                    painter.text(Pos2::new(name_x, cy), egui::Align2::LEFT_CENTER, shown, font.clone(), TEXT);
+
+                    let resp = resp.on_hover_text(format!(
+                        "{} • {} files\nAllocated {} • Logical {}",
+                        stat.ext,
+                        format_count(stat.count),
+                        format_bytes(stat.allocated_bytes),
+                        format_bytes(stat.logical_bytes)
+                    ));
+                    if resp.clicked() {
+                        actions.push(Action::HighlightExt(if is_sel { None } else { Some(*ext_id) }));
+                    }
+                }
+                if total > 200 {
+                    ui.label(RichText::new(format!("+ {} more types", format_count((total - 200) as u64))).small().color(TEXT_DIM));
+                }
+            });
+        }
+        self.apply(actions);
     }
 
     fn render_treemap_panel(&mut self, ui: &mut egui::Ui) {
-        let mut pending_new_root: Option<NodeId> = None;
+        let mut actions = Vec::new();
 
-        // Breadcrumb bar (deferred mutation avoids borrow conflict on self.arena)
-        ui.horizontal(|ui| {
-            ui.strong("Treemap Focus:");
-            if let Some(arena) = &self.arena {
-                let parent_id = arena.nodes[self.treemap_root as usize].parent;
-                let focus_label = arena.full_path(self.treemap_root).to_string_lossy().into_owned();
-
-                if self.treemap_root != 0 && ui.small_button("⬆ Up One Level").clicked() {
-                    if parent_id != u32::MAX {
-                        pending_new_root = Some(parent_id);
+        // Breadcrumb: every folder from the scan root to the treemap focus is clickable.
+        if let Some(arena) = &self.arena {
+            ui.horizontal(|ui| {
+                let up = ui.add_enabled(self.treemap_root != 0, egui::Button::new("⬆").small());
+                if up.on_hover_text("Up one level (Backspace or right-click the treemap)").clicked() {
+                    let p = arena.nodes[self.treemap_root as usize].parent;
+                    if p != INVALID_NODE {
+                        actions.push(Action::TreemapRoot(p));
                     }
                 }
-                if self.treemap_root != 0 && ui.small_button("🏠 Drive Root").clicked() {
-                    pending_new_root = Some(0);
+                let mut chain = Vec::new();
+                let mut cur = self.treemap_root;
+                while cur != INVALID_NODE && chain.len() < 512 {
+                    chain.push(cur);
+                    cur = arena.nodes[cur as usize].parent;
                 }
-                ui.label(RichText::new(focus_label).monospace());
-            }
-        });
-
-        if let Some(new_root) = pending_new_root.take() {
-            self.treemap_root = new_root;
-            self.invalidate_treemap();
+                chain.reverse();
+                // Show the root, an ellipsis, and the last few levels when it's deep.
+                let keep_tail = 4;
+                let crumbs: Vec<Option<NodeId>> = if chain.len() > keep_tail + 2 {
+                    std::iter::once(Some(chain[0]))
+                        .chain(std::iter::once(None))
+                        .chain(chain[chain.len() - keep_tail..].iter().map(|&c| Some(c)))
+                        .collect()
+                } else {
+                    chain.iter().map(|&c| Some(c)).collect()
+                };
+                for (i, crumb) in crumbs.iter().enumerate() {
+                    if i > 0 {
+                        ui.label(RichText::new("›").color(TEXT_DIM));
+                    }
+                    match crumb {
+                        None => {
+                            ui.label(RichText::new("…").color(TEXT_DIM));
+                        }
+                        Some(id) => {
+                            let name = arena.node_name(*id);
+                            let short: String = if name.chars().count() > 28 {
+                                name.chars().take(27).chain(std::iter::once('…')).collect()
+                            } else {
+                                name.to_string()
+                            };
+                            let is_last = *id == self.treemap_root;
+                            let text = if is_last { RichText::new(short).strong() } else { RichText::new(short) };
+                            if ui
+                                .add(egui::Button::new(text).frame(false).small())
+                                .on_hover_text(arena.full_path(*id).to_string_lossy())
+                                .clicked()
+                                && !is_last
+                            {
+                                actions.push(Action::TreemapRoot(*id));
+                            }
+                        }
+                    }
+                }
+            });
         }
+        self.apply(std::mem::take(&mut actions));
 
         let avail = ui.available_size();
         let (canvas_rect, canvas_resp) = ui.allocate_exact_size(avail, Sense::click());
@@ -1076,7 +2020,6 @@ impl OmniTreeApp {
             self.treemap_root,
             self.use_allocated_size,
         );
-
         if key != self.last_treemap_bounds {
             if let Some(arena) = &self.arena {
                 self.cached_tiles = build_treemap(
@@ -1095,134 +2038,218 @@ impl OmniTreeApp {
             }
         }
 
-        // Capture interaction states BEFORE consuming `canvas_resp` in `on_hover_ui_at_pointer`
         let pointer_pos = canvas_resp.hover_pos();
         let clicked = canvas_resp.clicked();
         let double_clicked = canvas_resp.double_clicked();
         let secondary_clicked = canvas_resp.secondary_clicked();
 
-        let mut hovered_info: Option<(NodeId, PathBuf, u64, u64, NodeId)> = None;
-        let mut parent_on_right_click: Option<NodeId> = None;
+        let Some(arena) = &self.arena else { return };
+        let painter = ui.painter_at(canvas_rect);
+        painter.rect_filled(canvas_rect, 0.0, Color32::from_gray(18));
 
-        if let Some(arena) = &self.arena {
-            let painter = ui.painter_at(canvas_rect);
-            painter.rect_filled(canvas_rect, 0.0, Color32::from_gray(18));
+        if self.cached_tiles.is_empty() {
+            painter.text(canvas_rect.center(), egui::Align2::CENTER_CENTER, "This folder is empty.", FontId::proportional(14.0), TEXT_DIM);
+        }
 
-            let mut hovered_node: Option<NodeId> = None;
+        let mut hovered: Option<(NodeId, Rect)> = None;
+        // Outline the selected folder too, not just selected files: it's the union of the
+        // tiles drawn for its contents.
+        let selected_dir = self
+            .selected_node
+            .filter(|&s| arena.nodes[s as usize].is_dir() && s != self.treemap_root);
+        let mut selected_dir_rect: Option<Rect> = None;
 
-            for tile in &self.cached_tiles {
-                let r = Rect::from_min_size(
-                    Pos2::new(tile.rect.x, tile.rect.y),
-                    Vec2::new(tile.rect.w, tile.rect.h),
+        for tile in &self.cached_tiles {
+            let r = Rect::from_min_size(Pos2::new(tile.rect.x, tile.rect.y), Vec2::new(tile.rect.w, tile.rect.h));
+            let node = &arena.nodes[tile.node_id as usize];
+            let base_rgb = arena.ext_stats[node.ext_id as usize].color;
+            let dimmed = self.highlighted_ext.map(|ext| ext != node.ext_id).unwrap_or(false);
+            let fill = if dimmed {
+                Color32::from_rgb(base_rgb[0] / 5, base_rgb[1] / 5, base_rgb[2] / 5)
+            } else {
+                let shade = 1.0 - (tile.depth as f32 * 0.07).min(0.35);
+                Color32::from_rgb(
+                    (base_rgb[0] as f32 * shade) as u8,
+                    (base_rgb[1] as f32 * shade) as u8,
+                    (base_rgb[2] as f32 * shade) as u8,
+                )
+            };
+            painter.rect_filled(r.shrink(0.5), CornerRadius::ZERO, fill);
+            if r.width() > 6.0 && r.height() > 6.0 && !dimmed {
+                let band = Rect::from_min_size(r.min, Vec2::new(r.width(), (r.height() * 0.28).min(8.0)));
+                painter.rect_filled(band, CornerRadius::ZERO, Color32::from_rgba_unmultiplied(255, 255, 255, 26));
+            }
+            if self.selected_node == Some(tile.node_id) {
+                painter.rect_stroke(r, CornerRadius::ZERO, Stroke::new(2.0, Color32::WHITE), StrokeKind::Inside);
+            }
+            if let Some(dir) = selected_dir {
+                if is_descendant(arena, tile.node_id, dir, self.treemap_root) {
+                    selected_dir_rect = Some(selected_dir_rect.map_or(r, |u| u.union(r)));
+                }
+            }
+            if r.width() > 54.0 && r.height() > 18.0 {
+                let font = FontId::proportional(11.0);
+                let label = elide_end(arena.node_name(tile.node_id), r.width() - 8.0, |s| text_width(&painter, s, &font));
+                painter.with_clip_rect(r.shrink(2.0)).text(
+                    Pos2::new(r.min.x + 4.0, r.min.y + 3.0),
+                    egui::Align2::LEFT_TOP,
+                    label,
+                    font,
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 225),
                 );
-                let node = &arena.nodes[tile.node_id as usize];
-                let base_rgb = arena.ext_stats[node.ext_id as usize].color;
-
-                let dimmed = self
-                    .highlighted_ext
-                    .map(|ext| ext != node.ext_id)
-                    .unwrap_or(false);
-
-                let fill = if dimmed {
-                    Color32::from_rgb(base_rgb[0] / 5, base_rgb[1] / 5, base_rgb[2] / 5)
-                } else {
-                    let shade = 1.0 - (tile.depth as f32 * 0.07).min(0.35);
-                    Color32::from_rgb(
-                        (base_rgb[0] as f32 * shade) as u8,
-                        (base_rgb[1] as f32 * shade) as u8,
-                        (base_rgb[2] as f32 * shade) as u8,
-                    )
-                };
-
-                painter.rect_filled(r.shrink(0.5), CornerRadius::ZERO, fill);
-
-                // Cushion highlight top-left bevel for 3D ridge perception
-                if r.width() > 6.0 && r.height() > 6.0 && !dimmed {
-                    let highlight_band = Rect::from_min_size(
-                        r.min,
-                        Vec2::new(r.width(), (r.height() * 0.28).min(8.0)),
-                    );
-                    painter.rect_filled(
-                        highlight_band,
-                        CornerRadius::ZERO,
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 26),
-                    );
-                }
-
-                if self.selected_node == Some(tile.node_id) {
-                    painter.rect_stroke(
-                        r,
-                        CornerRadius::ZERO,
-                        Stroke::new(2.0, Color32::WHITE),
-                        StrokeKind::Inside,
-                    );
-                }
-
-                if r.width() > 54.0 && r.height() > 18.0 {
-                    let name = arena.node_name(tile.node_id);
-                    painter.with_clip_rect(r.shrink(3.0)).text(
-                        Pos2::new(r.min.x + 4.0, r.min.y + 3.0),
-                        egui::Align2::LEFT_TOP,
-                        name,
-                        egui::FontId::proportional(11.0),
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 220),
-                    );
-                }
-
-                if let Some(pos) = pointer_pos {
-                    if r.contains(pos) {
-                        hovered_node = Some(tile.node_id);
-                    }
-                }
             }
-
-            if let Some(hid) = hovered_node {
-                let n = &arena.nodes[hid as usize];
-                let zoom_candidate = if n.is_dir() { hid } else { n.parent };
-                hovered_info = Some((
-                    hid,
-                    arena.full_path(hid),
-                    n.allocated_size,
-                    n.logical_size,
-                    zoom_candidate,
-                ));
+            if pointer_pos.is_some_and(|p| r.contains(p)) {
+                hovered = Some((tile.node_id, r));
             }
+        }
+        if let Some(r) = selected_dir_rect {
+            painter.rect_stroke(r, CornerRadius::ZERO, Stroke::new(2.0, Color32::WHITE), StrokeKind::Inside);
+        }
+        if let Some((_, r)) = hovered {
+            painter.rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.5, Color32::from_rgba_unmultiplied(255, 255, 255, 180)), StrokeKind::Inside);
+        }
 
-            if secondary_clicked && self.treemap_root != 0 {
-                let p = arena.nodes[self.treemap_root as usize].parent;
-                if p != u32::MAX {
-                    parent_on_right_click = Some(p);
-                }
+        if secondary_clicked && self.treemap_root != 0 {
+            let p = arena.nodes[self.treemap_root as usize].parent;
+            if p != INVALID_NODE {
+                actions.push(Action::TreemapRoot(p));
             }
         }
 
-        // Now `&self.arena` borrow has ended, so mutating `self` and moving `canvas_resp` is 100% safe!
-        if let Some((hid, hover_path, hover_alloc, hover_logic, zoom_candidate)) = hovered_info {
+        if let Some((hid, _)) = hovered {
+            let n = arena.nodes[hid as usize];
+            let path = arena.full_path(hid);
             if clicked {
-                self.selected_node = Some(hid);
-                self.reveal_in_tree(hid);
+                actions.push(Action::ShowInTree(hid));
             }
-            if double_clicked && zoom_candidate != u32::MAX {
-                self.treemap_root = zoom_candidate;
-                self.invalidate_treemap();
+            if double_clicked {
+                actions.push(Action::Zoom(hid));
             }
-
             canvas_resp.on_hover_ui_at_pointer(|ui| {
-                ui.strong(hover_path.to_string_lossy());
+                ui.set_max_width(520.0);
+                ui.add(egui::Label::new(RichText::new(path.to_string_lossy()).strong()).wrap());
                 ui.label(format!(
-                    "Allocated: {}  |  Logical: {}",
-                    format_bytes(hover_alloc),
-                    format_bytes(hover_logic)
+                    "Allocated {} • Logical {}",
+                    format_bytes(n.allocated_size),
+                    format_bytes(n.logical_size)
                 ));
                 ui.small("Click to select • Double-click to zoom in • Right-click to zoom out");
             });
         }
-
-        if let Some(p) = parent_on_right_click {
-            self.treemap_root = p;
-            self.invalidate_treemap();
-        }
+        self.apply(actions);
     }
+}
+
+// ----------------------------------------------------------------------------------
+// Helpers
+// ----------------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum Dir {
+    Up,
+    Down,
+    Right,
+}
+
+fn paint_triangle(painter: &Painter, c: Pos2, r: f32, dir: Dir, color: Color32) {
+    let pts = match dir {
+        Dir::Right => vec![Pos2::new(c.x - r * 0.6, c.y - r), Pos2::new(c.x + r * 0.8, c.y), Pos2::new(c.x - r * 0.6, c.y + r)],
+        Dir::Down => vec![Pos2::new(c.x - r, c.y - r * 0.6), Pos2::new(c.x + r, c.y - r * 0.6), Pos2::new(c.x, c.y + r * 0.8)],
+        Dir::Up => vec![Pos2::new(c.x - r, c.y + r * 0.6), Pos2::new(c.x, c.y - r * 0.8), Pos2::new(c.x + r, c.y + r * 0.6)],
+    };
+    painter.add(Shape::convex_polygon(pts, color, Stroke::NONE));
+}
+
+/// Folder glyph: a tab plus a body; the open variant gets a lighter front flap.
+fn paint_folder_icon(painter: &Painter, r: Rect, open: bool) {
+    let back = Color32::from_rgb(196, 152, 64);
+    let front = Color32::from_rgb(232, 186, 88);
+    let body = Rect::from_min_max(Pos2::new(r.min.x, r.min.y + 3.0), Pos2::new(r.max.x, r.max.y - 1.0));
+    let tab = Rect::from_min_max(Pos2::new(r.min.x, r.min.y + 1.0), Pos2::new(r.min.x + r.width() * 0.45, r.min.y + 4.0));
+    painter.rect_filled(tab, 1.5, back);
+    painter.rect_filled(body, 2.0, back);
+    if open {
+        let flap = vec![
+            Pos2::new(body.min.x + 2.5, body.min.y + 3.5),
+            Pos2::new(body.max.x + 1.0, body.min.y + 3.5),
+            Pos2::new(body.max.x - 1.5, body.max.y),
+            Pos2::new(body.min.x, body.max.y),
+        ];
+        painter.add(Shape::convex_polygon(flap, front, Stroke::NONE));
+    } else {
+        let front_rect = Rect::from_min_max(Pos2::new(body.min.x, body.min.y + 2.5), body.max);
+        painter.rect_filled(front_rect, 2.0, front);
+    }
+}
+
+/// File glyph: a page with a folded corner.
+fn paint_file_icon(painter: &Painter, r: Rect) {
+    let page = Color32::from_gray(200);
+    let fold = Color32::from_gray(140);
+    let w = r.height() * 0.78;
+    let x0 = r.center().x - w / 2.0;
+    let x1 = x0 + w;
+    let (y0, y1) = (r.min.y, r.max.y);
+    let c = 4.0;
+    let outline = vec![
+        Pos2::new(x0, y0),
+        Pos2::new(x1 - c, y0),
+        Pos2::new(x1, y0 + c),
+        Pos2::new(x1, y1),
+        Pos2::new(x0, y1),
+    ];
+    painter.add(Shape::convex_polygon(outline, page, Stroke::NONE));
+    painter.add(Shape::convex_polygon(
+        vec![Pos2::new(x1 - c, y0), Pos2::new(x1, y0 + c), Pos2::new(x1 - c, y0 + c)],
+        fold,
+        Stroke::NONE,
+    ));
+}
+
+fn text_width(painter: &Painter, s: &str, font: &FontId) -> f32 {
+    painter.layout_no_wrap(s.to_owned(), font.clone(), TEXT).size().x
+}
+
+/// Is `node` inside `dir`? Stops at the treemap root (tiles never sit above it).
+fn is_descendant(arena: &DriveArena, mut node: NodeId, dir: NodeId, stop: NodeId) -> bool {
+    for _ in 0..64 {
+        if node == dir {
+            return true;
+        }
+        if node == stop || node == INVALID_NODE {
+            return false;
+        }
+        node = arena.nodes[node as usize].parent;
+    }
+    false
+}
+
+/// Case-insensitive, allocation-free name comparison.
+fn cmp_names(a: &str, b: &str) -> CmpOrdering {
+    a.chars()
+        .flat_map(char::to_lowercase)
+        .cmp(b.chars().flat_map(char::to_lowercase))
+}
+
+fn compare_nodes(arena: &DriveArena, sort: Sort, a: NodeId, b: NodeId) -> CmpOrdering {
+    let (na, nb) = (&arena.nodes[a as usize], &arena.nodes[b as usize]);
+    let ord = match sort.key {
+        SortKey::Name => {
+            // Folders stay on top in both directions, like a file manager.
+            let dirs_first = nb.is_dir().cmp(&na.is_dir());
+            if dirs_first != CmpOrdering::Equal {
+                return dirs_first;
+            }
+            cmp_names(arena.node_name(a), arena.node_name(b))
+        }
+        SortKey::Allocated => na.allocated_size.cmp(&nb.allocated_size),
+        SortKey::Logical => na.logical_size.cmp(&nb.logical_size),
+        SortKey::Files => na.file_count.cmp(&nb.file_count),
+    };
+    let ord = if sort.descending { ord.reverse() } else { ord };
+    // Stable, predictable tie-break: larger first, then by name.
+    ord.then_with(|| nb.allocated_size.cmp(&na.allocated_size))
+        .then_with(|| cmp_names(arena.node_name(a), arena.node_name(b)))
 }
 
 fn csv_field(s: &str) -> String {
@@ -1309,6 +2336,7 @@ fn reveal_in_os(path: &std::path::Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::arena::FLAG_DIR;
 
     #[test]
     fn csv_field_quotes_and_escapes() {
@@ -1330,5 +2358,42 @@ mod tests {
         assert_eq!(format_bytes(1023), "1023 B");
         assert_eq!(format_bytes(1536), "1.50 KB");
         assert_eq!(format_bytes(5 * 1024 * 1024 * 1024), "5.00 GB");
+    }
+
+    #[test]
+    fn columns_never_overlap_and_drop_logical_when_narrow() {
+        for width in [300.0f32, 520.0, 700.0, 900.0, 1600.0] {
+            let c = Columns::layout(0.0, width);
+            let mut spans = vec![c.name, c.allocated];
+            spans.extend(c.share);
+            spans.extend(c.logical);
+            spans.extend(c.files);
+            spans.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+            for w in spans.windows(2) {
+                assert!(w[0].1 <= w[1].0, "width {width}: {:?} overlaps {:?}", w[0], w[1]);
+            }
+            assert!(spans.iter().all(|s| s.1 <= width));
+            assert!(c.name.1 - c.name.0 >= 140.0, "width {width}: name column too narrow");
+            assert_eq!(c.logical.is_some(), width > 760.0);
+            assert_eq!(c.share.is_some(), width >= 520.0, "width {width}");
+        }
+    }
+
+    #[test]
+    fn sorting_by_name_keeps_folders_first_in_both_directions() {
+        let mut a = DriveArena::with_capacity(PathBuf::from("/r"), 8);
+        let f_b = a.push_node(0, "b.txt", 5, 5, 0);
+        let d_z = a.push_node(0, "Zeta", 0, 0, FLAG_DIR);
+        let f_a = a.push_node(0, "A.txt", 50, 50, 0);
+        let d_a = a.push_node(0, "alpha", 0, 0, FLAG_DIR);
+        a.finalize_hierarchy();
+        let sorted = |s: Sort| {
+            let mut v = vec![f_b, d_z, f_a, d_a];
+            v.sort_by(|&x, &y| compare_nodes(&a, s, x, y));
+            v
+        };
+        assert_eq!(sorted(Sort { key: SortKey::Name, descending: false }), vec![d_a, d_z, f_a, f_b]);
+        assert_eq!(sorted(Sort { key: SortKey::Name, descending: true }), vec![d_z, d_a, f_b, f_a]);
+        assert_eq!(sorted(Sort { key: SortKey::Allocated, descending: true })[0], f_a);
     }
 }

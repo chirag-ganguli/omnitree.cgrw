@@ -309,11 +309,33 @@ impl DriveArena {
         t.allocated_size = 0;
         t.logical_size = 0;
     }
+    /// True when `id` is connected to the scan root. Detached $MFT records (orphans,
+    /// system metadata) never show up in the tree and have no meaningful path.
+    pub fn is_attached(&self, mut id: NodeId) -> bool {
+        for _ in 0..4096 {
+            if id == 0 {
+                return true;
+            }
+            let p = self.nodes[id as usize].parent;
+            if p == INVALID_NODE {
+                return false;
+            }
+            id = p;
+        }
+        false
+    }
+
     /// Zero-allocation case-insensitive ASCII search across millions of records.
+    #[cfg(test)]
     pub fn search(&self, query: &str, max_results: usize) -> Vec<NodeId> {
+        self.search_counted(query, max_results).0
+    }
+
+    /// Like `search`, but also returns how many records matched before truncation.
+    pub fn search_counted(&self, query: &str, max_results: usize) -> (Vec<NodeId>, usize) {
         let q = query.trim().to_ascii_lowercase();
         if q.is_empty() {
-            return Vec::new();
+            return (Vec::new(), 0);
         }
         let q_bytes = q.as_bytes();
         let mut matches: Vec<NodeId> = (1..self.nodes.len() as NodeId)
@@ -324,17 +346,21 @@ impl DriveArena {
                     return false;
                 }
                 let name = self.node_name(id).as_bytes();
-                contains_ascii_case_insensitive(name, q_bytes)
+                contains_ascii_case_insensitive(name, q_bytes) && self.is_attached(id)
             })
             .collect();
-
-        matches.sort_unstable_by(|&a, &b| {
-            self.nodes[b as usize]
+        let total = matches.len();
+        let by_size = |a: &NodeId, b: &NodeId| {
+            self.nodes[*b as usize]
                 .allocated_size
-                .cmp(&self.nodes[a as usize].allocated_size)
-        });
-        matches.truncate(max_results);
-        matches
+                .cmp(&self.nodes[*a as usize].allocated_size)
+        };
+        if matches.len() > max_results {
+            matches.select_nth_unstable_by(max_results, by_size);
+            matches.truncate(max_results);
+        }
+        matches.sort_unstable_by(by_size);
+        (matches, total)
     }
 }
 
