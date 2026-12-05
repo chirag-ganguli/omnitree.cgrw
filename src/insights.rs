@@ -330,6 +330,18 @@ mod tests {
     use crate::arena::FLAG_DIR;
     use std::path::PathBuf;
 
+    /// A real drive / volume root on the platform running the tests (`C:\` or `/`).
+    /// Windows-style literals like `C:\Users` are a single file name on macOS and Linux.
+    fn volume_root() -> PathBuf {
+        PathBuf::from(if cfg!(windows) { "C:\\" } else { "/" })
+    }
+
+    fn under_root(parts: &[&str]) -> PathBuf {
+        let mut p = volume_root();
+        p.extend(parts);
+        p
+    }
+
     fn file(a: &mut DriveArena, parent: NodeId, name: &str, size: u64) -> NodeId {
         a.push_node(parent, name, size, size, 0)
     }
@@ -338,7 +350,7 @@ mod tests {
     }
 
     fn sample() -> DriveArena {
-        let mut a = DriveArena::with_capacity(PathBuf::from("C:\\"), 64);
+        let mut a = DriveArena::with_capacity(volume_root(), 64);
         file(&mut a, 0, "pagefile.sys", 8_000);
         let users = dir(&mut a, 0, "Users");
         let me = dir(&mut a, users, "me");
@@ -414,7 +426,7 @@ mod tests {
     #[test]
     fn rules_use_the_scan_roots_own_folder_name() {
         // Scanning %LOCALAPPDATA% directly: Temp's parent is the scan root itself.
-        let mut a = DriveArena::with_capacity(PathBuf::from(r"C:\Users\me\AppData\Local"), 16);
+        let mut a = DriveArena::with_capacity(under_root(&["Users", "me", "AppData", "Local"]), 16);
         let temp = dir(&mut a, 0, "Temp");
         file(&mut a, temp, "x.bin", 100);
         let npm = dir(&mut a, 0, "npm-cache");
@@ -442,7 +454,7 @@ mod tests {
 
     #[test]
     fn scanning_downloads_itself_finds_installers() {
-        let mut a = DriveArena::with_capacity(PathBuf::from(r"C:\Users\me\Downloads"), 4);
+        let mut a = DriveArena::with_capacity(under_root(&["Users", "me", "Downloads"]), 4);
         file(&mut a, 0, "tool-setup.msi", 100);
         file(&mut a, 0, "notes.txt", 100);
         a.finalize_hierarchy();
