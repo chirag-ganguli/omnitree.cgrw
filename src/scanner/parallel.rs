@@ -17,6 +17,9 @@ pub fn scan_parallel(root: &Path, progress: Arc<ScanProgress>) -> Result<DriveAr
     arena.scanner_backend = "Parallel Work-Stealing Engine (Rayon)".to_string();
 
     let mut seen_inodes: FxHashSet<u64> = FxHashSet::default();
+    // Stay on the root's file system: never descend into other mounted volumes.
+    let foreign_mounts: FxHashSet<PathBuf> =
+        crate::scanner::mounts::foreign_mounts_under(root).into_iter().collect();
     let mut frontier: Vec<(NodeId, PathBuf)> = vec![(0, root.to_path_buf())];
 
     while !frontier.is_empty() && !progress.is_cancelled() {
@@ -26,9 +29,20 @@ pub fn scan_parallel(root: &Path, progress: Arc<ScanProgress>) -> Result<DriveAr
                 let mut files = Vec::new();
                 let mut subdirs = Vec::new();
 
-                if let Ok(read_dir) = fs::read_dir(dir_path) {
-                    for entry in read_dir.flatten() {
-                        if let Ok(ft) = entry.file_type() {
+                if foreign_mounts.contains(dir_path) {
+                    return (*parent_id, RawDirResult { files, subdirs });
+                }
+                match fs::read_dir(dir_path) {
+                    Ok(read_dir) => {
+                        for entry in read_dir {
+                            let Ok(entry) = entry else {
+                                progress.skipped_errors.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            };
+                            let Ok(ft) = entry.file_type() else {
+                                progress.skipped_errors.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            };
                             if ft.is_symlink() {
                                 continue; // Never follow symlinks/junction loops
                             }
@@ -39,11 +53,15 @@ pub fn scan_parallel(root: &Path, progress: Arc<ScanProgress>) -> Result<DriveAr
                                 let logical = meta.len();
                                 let (alloc, inode) = platform_alloc_and_inode(&entry.path(), &meta);
                                 files.push((name, logical, alloc, inode));
+                            } else {
+                                progress.skipped_errors.fetch_add(1, Ordering::Relaxed);
                             }
                         }
                     }
-                }
-                progress
+                    Err(_) => {
+                        progress.skipped_errors.fetch_add(1, Ordering::Relaxed);
+                    }
+                }                progress
                     .scanned_items
                     .fetch_add((files.len() + subdirs.len()) as u64, Ordering::Relaxed);
                 (*parent_id, RawDirResult { files, subdirs })

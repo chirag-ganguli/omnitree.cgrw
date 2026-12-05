@@ -3,7 +3,10 @@ name = "omnitree"
 version = "0.1.0"
 edition = "2021"
 description = "Ultra-fast open-source $MFT & APFS disk space analyzer"
-license = "MIT OR Apache-2.0"
+license = "GPL-3.0-only"
+authors = ["Chirag Ganguli <https://chiragganguli.com>"]
+rust-version = "1.95"
+exclude = ["tools/"]
 
 [dependencies]
 eframe = { version = "0.36", default-features = true }
@@ -12,27 +15,39 @@ crossbeam-channel = "0.5"
 rustc-hash = "2.1"
 rfd = "0.17"
 trash = "5.4"
+ureq = { version = "3", features = ["json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
+    "Win32_System_Ioctl",
     "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
     "Win32_Security",
 ] }
 
+self-replace = "1.5"
+
 [target.'cfg(windows)'.build-dependencies]
-embed-manifest = "1.4"
+winresource = "0.1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+flate2 = "1"
+self-replace = "1.5"
+tar = "0.4"
 
 [profile.release]
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-panic = "abort"
 strip = true
 
 [package.metadata.bundle]
@@ -41,3 +56,4 @@ identifier = "org.omnitree.analyzer"
 version = "0.1.0"
 category = "Utility"
 short_description = "High-speed Disk Space Analyzer for Windows and macOS"
+icon = ["assets/icons/omnitree.icns", "assets/icons/omnitree-1024.png"]

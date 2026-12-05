@@ -1,3 +1,4 @@
+use rayon::prelude::*;
 use rustc_hash::FxHashMap;
 use std::path::{Path, PathBuf};
 
@@ -77,7 +78,11 @@ impl DriveArena {
         if let Some(&id) = self.ext_lookup.get(ext_lower) {
             return id;
         }
-        let id = self.ext_stats.len().min(u16::MAX as usize) as u16;
+        if self.ext_stats.len() >= u16::MAX as usize {
+            // Table full: lump any further unique extensions into the "<none>" bucket.
+            return 0;
+        }
+        let id = self.ext_stats.len() as u16;
         let color = palette_for_ext(ext_lower, id);
         self.ext_stats.push(ExtStat {
             ext: if ext_lower.is_empty() {
@@ -103,10 +108,13 @@ impl DriveArena {
         allocated_size: u64,
         flags: u8,
     ) -> NodeId {
-        let name_bytes = name.as_bytes();
         let name_offset = self.string_slab.len() as u32;
-        let capped_len = name_bytes.len().min(u16::MAX as usize);
-        self.string_slab.extend_from_slice(&name_bytes[..capped_len]);
+        let mut capped_len = name.len().min(u16::MAX as usize);
+        while !name.is_char_boundary(capped_len) {
+            capped_len -= 1;
+        }
+        self.string_slab
+            .extend_from_slice(&name.as_bytes()[..capped_len]);
 
         let ext_id = if (flags & FLAG_DIR) != 0 {
             0
@@ -259,30 +267,48 @@ impl DriveArena {
         }
     }
 
-    /// Live O(depth) subtraction when a user deletes a file or folder in the UI without rescanning!
+    /// Live removal when a user deletes a file or folder in the UI without rescanning.
+    /// Subtracts the subtree from every ancestor, flags all descendants as deleted
+    /// and keeps the per-extension totals in sync.
     pub fn mark_deleted_and_subtract(&mut self, target: NodeId) {
+        if target == 0 || target as usize >= self.nodes.len() {
+            return;
+        }
         let node = self.nodes[target as usize];
         if node.is_deleted() {
             return;
         }
-        let sub_alloc = node.allocated_size;
-        let sub_logic = node.logical_size;
-        let sub_files = node.file_count;
 
-        self.nodes[target as usize].flags |= FLAG_DELETED;
-        self.nodes[target as usize].allocated_size = 0;
-        self.nodes[target as usize].logical_size = 0;
-
-        let mut p = node.parent;
-        while p != INVALID_NODE {
-            let pn = &mut self.nodes[p as usize];
-            pn.allocated_size = pn.allocated_size.saturating_sub(sub_alloc);
-            pn.logical_size = pn.logical_size.saturating_sub(sub_logic);
-            pn.file_count = pn.file_count.saturating_sub(sub_files);
-            p = pn.parent;
+        // Hard-link duplicates never contributed to their parents' totals.
+        if node.flags & FLAG_HARDLINK_DUP == 0 {
+            let mut p = node.parent;
+            while p != INVALID_NODE {
+                let pn = &mut self.nodes[p as usize];
+                pn.allocated_size = pn.allocated_size.saturating_sub(node.allocated_size);
+                pn.logical_size = pn.logical_size.saturating_sub(node.logical_size);
+                pn.file_count = pn.file_count.saturating_sub(node.file_count);
+                p = pn.parent;
+            }
         }
-    }
 
+        let mut stack = vec![target];
+        while let Some(id) = stack.pop() {
+            let n = self.nodes[id as usize];
+            if !n.is_dir() && n.flags & FLAG_HARDLINK_DUP == 0 {
+                let ext = &mut self.ext_stats[n.ext_id as usize];
+                ext.allocated_bytes = ext.allocated_bytes.saturating_sub(n.allocated_size);
+                ext.logical_bytes = ext.logical_bytes.saturating_sub(n.logical_size);
+                ext.count = ext.count.saturating_sub(1);
+            }
+            self.nodes[id as usize].flags |= FLAG_DELETED;
+            let start = n.children_start as usize;
+            let end = start + n.children_len as usize;
+            stack.extend_from_slice(&self.children_slab[start..end]);
+        }
+        let t = &mut self.nodes[target as usize];
+        t.allocated_size = 0;
+        t.logical_size = 0;
+    }
     /// Zero-allocation case-insensitive ASCII search across millions of records.
     pub fn search(&self, query: &str, max_results: usize) -> Vec<NodeId> {
         let q = query.trim().to_ascii_lowercase();
@@ -291,6 +317,7 @@ impl DriveArena {
         }
         let q_bytes = q.as_bytes();
         let mut matches: Vec<NodeId> = (1..self.nodes.len() as NodeId)
+            .into_par_iter()
             .filter(|&id| {
                 let n = &self.nodes[id as usize];
                 if n.is_deleted() {
@@ -361,4 +388,113 @@ fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [u8; 3] {
         _ => (v, p, q),
     };
     [(r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8]
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// root(0) -> a(dir) -> [f1 100/4096 .txt, f2 50/4096 .TXT], b(dir) -> [big 1000/8192 .mp4], loose 10/512
+    fn sample() -> (DriveArena, NodeId, NodeId, NodeId) {
+        let mut a = DriveArena::with_capacity(PathBuf::from("/r"), 16);
+        let dir_a = a.push_node(0, "a", 0, 0, FLAG_DIR);
+        let dir_b = a.push_node(0, "b", 0, 0, FLAG_DIR);
+        a.push_node(dir_a, "f1.txt", 100, 4096, 0);
+        a.push_node(dir_a, "f2.TXT", 50, 4096, 0);
+        let big = a.push_node(dir_b, "big.mp4", 1000, 8192, 0);
+        a.push_node(0, "loose", 10, 512, 0);
+        a.finalize_hierarchy();
+        (a, dir_a, dir_b, big)
+    }
+
+    #[test]
+    fn finalize_rolls_up_sizes_and_counts() {
+        let (a, dir_a, dir_b, _) = sample();
+        assert_eq!(a.nodes[dir_a as usize].allocated_size, 8192);
+        assert_eq!(a.nodes[dir_a as usize].file_count, 2);
+        assert_eq!(a.nodes[dir_b as usize].logical_size, 1000);
+        assert_eq!(a.nodes[0].allocated_size, 8192 + 8192 + 512);
+        assert_eq!(a.nodes[0].file_count, 4);
+    }
+
+    #[test]
+    fn children_sorted_largest_first() {
+        let (a, ..) = sample();
+        let sizes: Vec<u64> = a
+            .children(0)
+            .iter()
+            .map(|&c| a.nodes[c as usize].allocated_size)
+            .collect();
+        assert!(sizes.windows(2).all(|w| w[0] >= w[1]), "{sizes:?}");
+    }
+
+    #[test]
+    fn extension_stats_are_case_insensitive() {
+        let (a, ..) = sample();
+        let txt = a.ext_stats.iter().find(|e| e.ext == ".txt").unwrap();
+        assert_eq!(txt.count, 2);
+        assert_eq!(txt.logical_bytes, 150);
+    }
+
+    #[test]
+    fn hardlink_duplicates_are_not_double_counted() {
+        let mut a = DriveArena::with_capacity(PathBuf::from("/r"), 4);
+        a.push_node(0, "x", 100, 100, 0);
+        a.push_node(0, "x2", 100, 100, FLAG_HARDLINK_DUP);
+        a.finalize_hierarchy();
+        assert_eq!(a.nodes[0].allocated_size, 100);
+    }
+
+    #[test]
+    fn delete_updates_ancestors_descendants_and_ext_stats() {
+        let (mut a, dir_a, _, _) = sample();
+        a.mark_deleted_and_subtract(dir_a);
+        assert_eq!(a.nodes[0].allocated_size, 8192 + 512);
+        assert_eq!(a.nodes[0].file_count, 2);
+        assert!(a.search("f1", 10).is_empty(), "descendants must be hidden");
+        let txt = a.ext_stats.iter().find(|e| e.ext == ".txt").unwrap();
+        assert_eq!(txt.count, 0);
+        // idempotent
+        a.mark_deleted_and_subtract(dir_a);
+        assert_eq!(a.nodes[0].allocated_size, 8192 + 512);
+    }
+
+    #[test]
+    fn delete_ignores_root() {
+        let (mut a, ..) = sample();
+        a.mark_deleted_and_subtract(0);
+        assert!(!a.nodes[0].is_deleted());
+    }
+
+    #[test]
+    fn search_is_case_insensitive_and_sorted() {
+        let (a, ..) = sample();
+        let hits = a.search("  TXT ", 10);
+        assert_eq!(hits.len(), 2);
+        assert!(a.search("", 10).is_empty());
+        assert_eq!(a.search("t", 1).len(), 1);
+    }
+
+    #[test]
+    fn full_path_joins_root_and_names() {
+        let (a, _, _, big) = sample();
+        assert_eq!(a.full_path(big), PathBuf::from("/r").join("b").join("big.mp4"));
+        assert_eq!(a.full_path(0), PathBuf::from("/r"));
+    }
+
+    #[test]
+    fn long_multibyte_names_truncate_on_char_boundary() {
+        let mut a = DriveArena::with_capacity(PathBuf::from("/r"), 2);
+        let name = "é".repeat(40_000); // 80_000 bytes
+        let id = a.push_node(0, &name, 1, 1, 0);
+        assert_ne!(a.node_name(id), "<invalid>");
+    }
+
+    #[test]
+    fn extension_table_overflow_does_not_corrupt_ids() {
+        let mut a = DriveArena::with_capacity(PathBuf::from("/r"), 2);
+        for i in 0..(u16::MAX as usize + 50) {
+            let id = a.intern_ext(&format!("e{i}"));
+            assert!((id as usize) < a.ext_stats.len());
+        }
+    }
 }

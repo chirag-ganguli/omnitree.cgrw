@@ -1,6 +1,6 @@
 #![cfg(windows)]
 
-use crate::arena::{DriveArena, NodeId, FLAG_DIR};
+use crate::arena::{DriveArena, NodeId, FLAG_DIR, INVALID_NODE};
 use crate::scanner::ScanProgress;
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -73,15 +73,29 @@ fn read_and_parse_mft_volume(
     let mft_lcn = u64::from_le_bytes(boot[0x30..0x38].try_into().unwrap());
     let raw_rec_clusters = boot[0x40] as i8;
 
+    if !(512..=4096).contains(&bytes_per_sector)
+        || !bytes_per_sector.is_power_of_two()
+        || sectors_per_cluster == 0
+        || cluster_size > 64 * 1024 * 1024
+    {
+        return Err("Invalid NTFS boot sector geometry".into());
+    }
+
     let record_size: usize = if raw_rec_clusters > 0 {
         (raw_rec_clusters as usize) * (cluster_size as usize)
     } else {
-        1usize << ((-raw_rec_clusters) as usize)
+        1usize << ((-(raw_rec_clusters as i32)) as u32).min(20)
     };
+    if !(512..=65536).contains(&record_size) || !record_size.is_power_of_two() {
+        return Err("Invalid NTFS MFT record size".into());
+    }
+    let mft_offset = mft_lcn
+        .checked_mul(cluster_size)
+        .ok_or("Invalid $MFT location")?;
 
     // 2. Read Record 0 ($MFT itself) to extract $MFT Data Runs across the volume
     let mut rec0 = vec![0u8; record_size.max(4096)];
-    read_exact_at(handle, mft_lcn * cluster_size, &mut rec0)?;
+    read_exact_at(handle, mft_offset, &mut rec0)?;
     let mut mft_rec0 = rec0[..record_size].to_vec();
     if !apply_usa_fixup(&mut mft_rec0) {
         return Err("Invalid $MFT Record 0 header".into());
@@ -145,10 +159,11 @@ fn read_and_parse_mft_volume(
         FxHashMap::with_capacity_and_hasher(parsed_records.len() / 4, Default::default());
     mft_to_arena.insert(5, 0); // NTFS Root Directory Record #5 -> Arena Root NodeId 0
 
-    // Pass 1: Insert all directories so parent NodeIds exist regardless of MFT record ordering
+    // Pass 1: Insert all directories so parent NodeIds exist regardless of MFT record ordering.
+    // They start detached; pass 2 attaches those that are reachable from the root.
     for rec in &parsed_records {
         if rec.is_dir {
-            let id = arena.push_node(0, &rec.name, 0, 0, FLAG_DIR);
+            let id = arena.push_node(INVALID_NODE, &rec.name, 0, 0, FLAG_DIR);
             mft_to_arena.insert(rec.record_idx, id);
         }
     }
@@ -173,24 +188,8 @@ fn read_and_parse_mft_volume(
         }
     }
 
-    // Remove any directories whose parent wasn't reachable from Root (Record 5)
-    for (&mft_id, &arena_id) in &mft_to_arena {
-        if mft_id != 5 && arena_id != 0 {
-            let rec_has_valid_root = {
-                let mut cur = arena_id;
-                let mut depth = 0;
-                while cur != 0 && depth < 512 {
-                    cur = arena.nodes[cur as usize].parent;
-                    depth += 1;
-                }
-                cur == 0
-            };
-            if !rec_has_valid_root {
-                arena.nodes[arena_id as usize].parent = u32::MAX;
-            }
-        }
-    }
-
+    // Detached subtrees (system metadata, orphans) are never reached by finalize_hierarchy's
+    // traversal from the root, so they do not affect any totals.
     arena.finalize_hierarchy();
     Ok(arena)
 }
@@ -211,7 +210,7 @@ fn read_exact_at(handle: HANDLE, offset: u64, buf: &mut [u8]) -> Result<(), Stri
             std::ptr::null_mut(),
         )
     };
-    if read_ok == 0 || bytes_read == 0 {
+    if read_ok == 0 || bytes_read as usize != buf.len() {
         return Err("ReadFile failed on raw volume".into());
     }
     Ok(())
@@ -260,7 +259,7 @@ fn extract_mft_data_runs(rec0: &[u8], cluster_size: u64) -> Result<Vec<(u64, u64
         }
 
         // Unnamed $DATA attribute (0x80)
-        if attr_type == 0x80 && rec0[off + 8] == 1 && rec0[off + 9] == 0 {
+        if attr_type == 0x80 && attr_len >= 0x40 && rec0[off + 8] == 1 && rec0[off + 9] == 0 {
             let run_off = off + u16::from_le_bytes([rec0[off + 0x20], rec0[off + 0x21]]) as usize;
             let mut pos = run_off;
             let mut current_lcn: i64 = 0;
@@ -319,6 +318,11 @@ fn parse_single_mft_record(record_idx: u64, raw: &[u8]) -> Option<ParsedMftRecor
     let flags = u16::from_le_bytes([raw[0x16], raw[0x17]]);
     if (flags & 0x0001) == 0 {
         return None; // Record not in use (deleted)
+    }
+
+    // Extension records (non-zero base reference) only continue another record's attributes.
+    if u64::from_le_bytes(raw[0x20..0x28].try_into().unwrap()) != 0 {
+        return None;
     }
 
     let mut rec = raw.to_vec();

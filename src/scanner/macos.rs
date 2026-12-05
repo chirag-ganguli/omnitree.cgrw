@@ -16,7 +16,7 @@ const ATTR_CMN_NAME: u32 = 0x0000_0001;
 const ATTR_CMN_OBJTYPE: u32 = 0x0000_0008;
 const ATTR_CMN_FILEID: u32 = 0x0200_0000;
 const ATTR_CMN_RETURNED_ATTRS: u32 = 0x8000_0000;
-const ATTR_CMN_ERROR: u32 = 0x1000_0000;
+const ATTR_CMN_ERROR: u32 = 0x2000_0000;
 
 const ATTR_FILE_TOTALSIZE: u32 = 0x0000_0002;
 const ATTR_FILE_ALLOCSIZE: u32 = 0x0000_0004;
@@ -44,13 +44,18 @@ struct AttrReference {
 struct BulkDirResult {
     files: Vec<(String, u64, u64, u64)>, // name, logical, allocated, inode
     subdirs: Vec<(String, PathBuf)>,
+    /// The directory itself could not be opened (permissions, vanished, ...).
+    unreadable: bool,
 }
 
 pub fn scan_apfs_bulk(root: &Path, progress: Arc<ScanProgress>) -> Result<DriveArena, String> {
     let mut arena = DriveArena::with_capacity(root.to_path_buf(), 300_000);
     arena.scanner_backend = "macOS APFS Kernel Bulk Engine (getattrlistbulk)".to_string();
 
-    let is_root_slash = root == Path::new("/");
+    // Stay on the root's file system. This also skips /System/Volumes/Data (whose
+    // contents are already reachable through firmlinks), /dev and every drive in /Volumes.
+    let foreign_mounts: FxHashSet<PathBuf> =
+        crate::scanner::mounts::foreign_mounts_under(root).into_iter().collect();
     let mut seen_inodes: FxHashSet<u64> = FxHashSet::default();
     let mut frontier: Vec<(NodeId, PathBuf)> = vec![(0, root.to_path_buf())];
 
@@ -58,7 +63,14 @@ pub fn scan_apfs_bulk(root: &Path, progress: Arc<ScanProgress>) -> Result<DriveA
         let batch_results: Vec<(NodeId, BulkDirResult)> = frontier
             .par_iter()
             .map(|(parent_id, dir_path)| {
-                let res = read_dir_bulk(dir_path, is_root_slash);
+                let res = if foreign_mounts.contains(dir_path) {
+                    BulkDirResult { files: Vec::new(), subdirs: Vec::new(), unreadable: false }
+                } else {
+                    read_dir_bulk(dir_path)
+                };
+                if res.unreadable {
+                    progress.skipped_errors.fetch_add(1, Ordering::Relaxed);
+                }
                 progress.scanned_items.fetch_add(
                     (res.files.len() + res.subdirs.len()) as u64,
                     Ordering::Relaxed,
@@ -88,24 +100,17 @@ pub fn scan_apfs_bulk(root: &Path, progress: Arc<ScanProgress>) -> Result<DriveA
     Ok(arena)
 }
 
-fn read_dir_bulk(dir_path: &Path, skip_firmlink_dups: bool) -> BulkDirResult {
+fn read_dir_bulk(dir_path: &Path) -> BulkDirResult {
     let mut files = Vec::new();
     let mut subdirs = Vec::new();
 
-    // Avoid double-scanning macOS firmlink mount mirror at /System/Volumes/Data when scanning /
-    if skip_firmlink_dups
-        && (dir_path == Path::new("/System/Volumes/Data") || dir_path == Path::new("/dev"))
-    {
-        return BulkDirResult { files, subdirs };
-    }
-
     let Ok(c_path) = CString::new(dir_path.as_os_str().as_bytes()) else {
-        return BulkDirResult { files, subdirs };
+        return BulkDirResult { files, subdirs, unreadable: true };
     };
 
     let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDONLY | libc::O_DIRECTORY) };
     if fd < 0 {
-        return BulkDirResult { files, subdirs };
+        return BulkDirResult { files, subdirs, unreadable: true };
     }
 
     let mut attr_list = libc::attrlist {
@@ -213,5 +218,5 @@ fn read_dir_bulk(dir_path: &Path, skip_firmlink_dups: bool) -> BulkDirResult {
     unsafe {
         libc::close(fd);
     }
-    BulkDirResult { files, subdirs }
+    BulkDirResult { files, subdirs, unreadable: false }
 }
