@@ -1,0 +1,191 @@
+name: Build & Auto-Release (Windows + macOS)
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1. Build Windows x86_64 Native Release (.exe + portable .zip)
+  # ---------------------------------------------------------------------------
+  build-windows:
+    name: Build Windows (x86_64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Compile Release Binary
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Package Windows Artifacts & SHA256
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist
+          Copy-Item "target\x86_64-pc-windows-msvc\release\omnitree.exe" -Destination "dist\OmniTree-windows-x64.exe"
+          Compress-Archive -Path "dist\OmniTree-windows-x64.exe" -DestinationPath "dist\OmniTree-windows-x64.zip"
+          Get-FileHash "dist\OmniTree-windows-x64.exe" -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  OmniTree-windows-x64.exe" } | Out-File -Encoding utf8 "dist\OmniTree-windows-x64.sha256"
+
+      - name: Upload Windows Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-artifacts
+          path: |
+            dist/OmniTree-windows-x64.exe
+            dist/OmniTree-windows-x64.zip
+            dist/OmniTree-windows-x64.sha256
+
+  # ---------------------------------------------------------------------------
+  # 2. Build macOS Universal App Bundle + DMG (Apple Silicon + Intel)
+  # ---------------------------------------------------------------------------
+  build-macos:
+    name: Build macOS Universal (.dmg & .app)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable (Apple Silicon + Intel targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Cargo registry & build
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Apple Silicon (ARM64) & Intel (x86_64) Binaries
+        run: |
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+
+      - name: Create Universal macOS .app Bundle & .dmg
+        run: |
+          mkdir -p dist
+          APP_DIR="dist/OmniTree.app/Contents"
+          mkdir -p "$APP_DIR/MacOS"
+          mkdir -p "$APP_DIR/Resources"
+
+          # Fuse ARM64 + x86_64 into a single Universal Mach-O binary
+          lipo -create \
+            target/aarch64-apple-darwin/release/omnitree \
+            target/x86_64-apple-darwin/release/omnitree \
+            -output "$APP_DIR/MacOS/omnitree"
+          chmod +x "$APP_DIR/MacOS/omnitree"
+
+          # Extract version from Cargo.toml
+          VERSION=$(grep '^version =' Cargo.toml | head -n1 | cut -d '"' -f2)
+
+          # Generate macOS Info.plist with Retina HiDPI enabled
+          cat > "$APP_DIR/Info.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//Plist 1.0.dtd">
+          <plist version="1.0">
+          <dict>
+              <key>CFBundleExecutable</key>
+              <string>omnitree</string>
+              <key>CFBundleIdentifier</key>
+              <string>org.omnitree.analyzer</string>
+              <key>CFBundleName</key>
+              <string>OmniTree</string>
+              <key>CFBundleDisplayName</key>
+              <string>OmniTree</string>
+              <key>CFBundleVersion</key>
+              <string>${VERSION}</string>
+              <key>CFBundleShortVersionString</key>
+              <string>${VERSION}</string>
+              <key>CFBundlePackageType</key>
+              <string>APPL</string>
+              <key>LSMinimumSystemVersion</key>
+              <string>11.0</string>
+              <key>NSHighResolutionCapable</key>
+              <true/>
+          </dict>
+          </plist>
+          EOF
+
+          # Ad-hoc sign bundle (required for Apple Silicon execution without paid Apple Dev ID)
+          codesign --force --deep --sign - "dist/OmniTree.app"
+
+          # Package .app.tar.gz
+          tar -czf "dist/OmniTree-macos-universal.app.tar.gz" -C dist OmniTree.app
+
+          # Package drag-and-drop .dmg with Applications symlink
+          mkdir -p dmg_staging
+          cp -R "dist/OmniTree.app" dmg_staging/
+          ln -s /Applications dmg_staging/Applications
+          hdiutil create -volname "OmniTree" -srcfolder dmg_staging -ov -format UDZO "dist/OmniTree-macos-universal.dmg"
+
+          shasum -a 256 "dist/OmniTree-macos-universal.dmg" > "dist/OmniTree-macos-universal.sha256"
+
+      - name: Upload macOS Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-artifacts
+          path: |
+            dist/OmniTree-macos-universal.dmg
+            dist/OmniTree-macos-universal.app.tar.gz
+            dist/OmniTree-macos-universal.sha256
+
+  # ---------------------------------------------------------------------------
+  # 3. Publish GitHub Release (Rolling "nightly" on push OR Versioned on tag)
+  # ---------------------------------------------------------------------------
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-macos]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Built Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Determine Release Tag & Metadata
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+            echo "title=OmniTree ${TAG}" >> "$GITHUB_OUTPUT"
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          else
+            SHORT_SHA=$(echo "${GITHUB_SHA}" | cut -c1-7)
+            echo "tag=nightly" >> "$GITHUB_OUTPUT"
+            echo "title=OmniTree Latest Build (${SHORT_SHA})" >> "$GITHUB_OUTPUT"
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Delete Existing Nightly Tag (if rolling push)
+        if: steps.meta.outputs.tag == 'nightly'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release delete nightly --yes --cleanup-tag || true
+
+      - name: Create GitHub Release & Upload Binaries
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: ${{ steps.meta.outputs.title }}
+          prerelease: ${{ steps.meta.outputs.prerelease }}
+          generate_release_notes: true
+          files: release-assets/*

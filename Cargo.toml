@@ -1,0 +1,43 @@
+[package]
+name = "omnitree"
+version = "0.1.0"
+edition = "2021"
+description = "Ultra-fast open-source $MFT & APFS disk space analyzer"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+eframe = { version = "0.36", default-features = true }
+rayon = "1.10"
+crossbeam-channel = "0.5"
+rustc-hash = "2.1"
+rfd = "0.17"
+trash = "5.4"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_UI_Shell",
+    "Win32_Security",
+] }
+
+[target.'cfg(windows)'.build-dependencies]
+embed-manifest = "1.4"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[package.metadata.bundle]
+name = "OmniTree"
+identifier = "org.omnitree.analyzer"
+version = "0.1.0"
+category = "Utility"
+short_description = "High-speed Disk Space Analyzer for Windows and macOS"
