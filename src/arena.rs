@@ -8,6 +8,12 @@ pub const INVALID_NODE: NodeId = u32::MAX;
 pub const FLAG_DIR: u8 = 1 << 0;
 pub const FLAG_HARDLINK_DUP: u8 = 1 << 1;
 pub const FLAG_DELETED: u8 = 1 << 2;
+/// A file or folder found only as a freed NTFS record (permanently deleted). These nodes hang
+/// off a parent for path building but are not in any `children` slice, so they never count
+/// towards folder totals, the treemap or search.
+pub const FLAG_UNDELETED: u8 = 1 << 3;
+/// Some of an undeleted file's clusters have been reused, so its content is partly lost.
+pub const FLAG_PARTIAL: u8 = 1 << 4;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -54,6 +60,8 @@ pub struct DriveArena {
     pub string_slab: Vec<u8>,
     pub ext_stats: Vec<ExtStat>,
     ext_lookup: FxHashMap<String, u16>,
+    /// NTFS MFT record number of every undeleted node, used to read its data back.
+    pub mft_records: FxHashMap<NodeId, u64>,
 }
 
 impl DriveArena {
@@ -67,6 +75,7 @@ impl DriveArena {
             string_slab: Vec::with_capacity(est_nodes * 18),
             ext_stats: Vec::new(),
             ext_lookup: FxHashMap::default(),
+            mft_records: FxHashMap::default(),
         };
         arena.intern_ext(""); // 0 = no extension / directory
         let root_label = root_path.to_string_lossy().to_string();
@@ -137,6 +146,32 @@ impl DriveArena {
             ext_id,
             flags,
         });
+        id
+    }
+
+    /// Adds a permanently deleted entry after `finalize_hierarchy`. It points at `parent` for
+    /// its path but is not registered as a child, so no total, tree or treemap includes it.
+    /// Extensions are looked up but never created, so it can't add empty rows to the file-type panel.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub fn push_undeleted(
+        &mut self,
+        parent: NodeId,
+        name: &str,
+        logical: u64,
+        allocated: u64,
+        flags: u8,
+        mft_record: u64,
+    ) -> NodeId {
+        let id = self.push_node(parent, name, logical, allocated, flags | FLAG_UNDELETED);
+        let ext = if flags & FLAG_DIR != 0 {
+            0
+        } else {
+            extract_ext_lower(name)
+                .and_then(|e| self.ext_lookup.get(&e).copied())
+                .unwrap_or(0)
+        };
+        self.nodes[id as usize].ext_id = ext;
+        self.mft_records.insert(id, mft_record);
         id
     }
 
@@ -275,7 +310,7 @@ impl DriveArena {
             return;
         }
         let node = self.nodes[target as usize];
-        if node.is_deleted() {
+        if node.is_deleted() || node.flags & FLAG_UNDELETED != 0 {
             return;
         }
 
@@ -309,6 +344,27 @@ impl DriveArena {
         t.allocated_size = 0;
         t.logical_size = 0;
     }
+    /// Finds the node for an absolute path inside the scanned tree (case-insensitive).
+    /// `None` when the path is outside the scan root or doesn't exist in the scan.
+    pub fn find_abs(&self, path: &Path) -> Option<NodeId> {
+        let full = path.to_string_lossy().to_ascii_lowercase();
+        let root = self.root_path.to_string_lossy().to_ascii_lowercase();
+        let root = root.trim_end_matches(['\\', '/']);
+        let rest = full.strip_prefix(root)?;
+        if !rest.is_empty() && !rest.starts_with(['\\', '/']) {
+            return None; // `C:\Windows2` is not under `C:\Windows`
+        }
+        let mut id: NodeId = 0;
+        for part in rest.split(['\\', '/']).filter(|p| !p.is_empty()) {
+            id = self
+                .children(id)
+                .iter()
+                .copied()
+                .find(|&c| self.node_name(c).eq_ignore_ascii_case(part))?;
+        }
+        Some(id)
+    }
+
     /// True when `id` is connected to the scan root. Detached $MFT records (orphans,
     /// system metadata) never show up in the tree and have no meaningful path.
     pub fn is_attached(&self, mut id: NodeId) -> bool {
@@ -342,7 +398,7 @@ impl DriveArena {
             .into_par_iter()
             .filter(|&id| {
                 let n = &self.nodes[id as usize];
-                if n.is_deleted() {
+                if n.is_deleted() || n.flags & FLAG_UNDELETED != 0 {
                     return false;
                 }
                 let name = self.node_name(id).as_bytes();

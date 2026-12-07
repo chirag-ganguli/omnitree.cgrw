@@ -4,7 +4,7 @@
 //! Results only store node ids; sizes are always read live from the arena, so items the
 //! user moves to the Trash drop out and totals update without re-running the analysis.
 
-use crate::arena::{DriveArena, NodeId, FLAG_HARDLINK_DUP};
+use crate::arena::{DriveArena, NodeId, FLAG_DIR, FLAG_HARDLINK_DUP, FLAG_UNDELETED};
 
 /// How many entries the "Largest files" view keeps.
 pub const LARGEST_FILES: usize = 1_000;
@@ -21,12 +21,14 @@ pub enum Category {
     LargeLogs,
     Installers,
     RecycleBin,
+    /// Files removed for good (not in the Recycle Bin) whose data is still on the drive.
+    Deleted,
     OldWindows,
     SystemFiles,
 }
 
 impl Category {
-    pub const ALL: [Category; 9] = [
+    pub const ALL: [Category; 10] = [
         Category::DevCaches,
         Category::TempFiles,
         Category::AppCaches,
@@ -34,6 +36,7 @@ impl Category {
         Category::LargeLogs,
         Category::Installers,
         Category::RecycleBin,
+        Category::Deleted,
         Category::OldWindows,
         Category::SystemFiles,
     ];
@@ -47,6 +50,7 @@ impl Category {
             Category::LargeLogs => "Large log files",
             Category::Installers => "Installers in Downloads",
             Category::RecycleBin => "Recycle Bin / Trash",
+            Category::Deleted => "Permanently deleted (recoverable)",
             Category::OldWindows => "Previous Windows installations",
             Category::SystemFiles => "Page, swap & hibernation files",
         }
@@ -61,6 +65,7 @@ impl Category {
             Category::LargeLogs => "Log files over 10 MB. Check nothing is still writing to them.",
             Category::Installers => "Setup files and disk images in Downloads that are often no longer needed after installing.",
             Category::RecycleBin => "Already deleted, but still using space. Empty it from Explorer or Finder.",
+            Category::Deleted => "Deleted for good, not in the Recycle Bin, but the data is still on the drive until something overwrites it. Select a file and choose Recover to copy it out. Save to a different drive when you can: writing to this one can destroy the very files you're trying to get back. Files marked ⚠ have had some of their space reused and may be damaged.",
             Category::OldWindows => "Left behind by Windows upgrades. Remove them with Disk Cleanup or Storage Sense, not by hand.",
             Category::SystemFiles => "Managed by the operating system. Shown so you know where the space goes; don't delete them.",
         }
@@ -70,7 +75,7 @@ impl Category {
     pub fn deletable(self) -> bool {
         !matches!(
             self,
-            Category::RecycleBin | Category::OldWindows | Category::SystemFiles
+            Category::RecycleBin | Category::Deleted | Category::OldWindows | Category::SystemFiles
         )
     }
 }
@@ -88,9 +93,27 @@ pub struct Insights {
     pub groups: Vec<Group>,
     /// Largest files on the scanned tree, largest first.
     pub largest_files: Vec<NodeId>,
+    /// Totals of the `Deleted` group, computed once: the list is large and never changes live.
+    pub deleted_allocated: u64,
+    pub deleted_logical: u64,
+    pub deleted_count: usize,
+    /// OS-managed space with one-click cleanups.
+    pub system: crate::system_space::SystemSpace,
 }
 
 impl Insights {
+    /// `(bytes, item count)` of a category. The permanently-deleted list is cached because
+    /// it can be huge and this is called every frame.
+    pub fn group_total(&self, arena: &DriveArena, c: Category, allocated: bool) -> (u64, usize) {
+        if c == Category::Deleted {
+            let bytes = if allocated { self.deleted_allocated } else { self.deleted_logical };
+            return (bytes, self.deleted_count);
+        }
+        self.group(c)
+            .map(|g| live_total(arena, &g.items, allocated))
+            .unwrap_or((0, 0))
+    }
+
     pub fn group(&self, c: Category) -> Option<&Group> {
         self.groups.iter().find(|g| g.category == c)
     }
@@ -112,17 +135,63 @@ pub fn live_total(arena: &DriveArena, items: &[NodeId], allocated: bool) -> (u64
 }
 
 pub fn analyze(arena: &DriveArena) -> Insights {
-    Insights {
-        groups: find_cleanup_candidates(arena),
-        largest_files: largest_files(arena, LARGEST_FILES),
+    let mut groups = find_cleanup_candidates(arena);
+    let deleted = find_deleted_files(arena);
+    let (mut deleted_allocated, mut deleted_logical) = (0u64, 0u64);
+    for &id in &deleted {
+        let n = &arena.nodes[id as usize];
+        deleted_allocated += n.allocated_size;
+        deleted_logical += n.logical_size;
     }
+    let deleted_count = deleted.len();
+    if !deleted.is_empty() {
+        let at = groups
+            .iter()
+            .position(|g| g.category > Category::Deleted)
+            .unwrap_or(groups.len());
+        groups.insert(at, Group { category: Category::Deleted, items: deleted });
+    }
+    let mut insights = Insights {
+        groups,
+        largest_files: largest_files(arena, LARGEST_FILES),
+        deleted_allocated,
+        deleted_logical,
+        deleted_count,
+        system: Default::default(),
+    };
+    insights.system = crate::system_space::detect(arena, &insights);
+    insights
+}
+
+/// Permanently deleted files found in the raw MFT, largest first.
+fn find_deleted_files(arena: &DriveArena) -> Vec<NodeId> {
+    let mut ids: Vec<NodeId> = arena
+        .mft_records
+        .keys()
+        .copied()
+        .filter(|&id| {
+            let n = &arena.nodes[id as usize];
+            n.flags & FLAG_UNDELETED != 0 && n.flags & FLAG_DIR == 0
+        })
+        .collect();
+    ids.sort_unstable_by(|&a, &b| {
+        let (na, nb) = (&arena.nodes[a as usize], &arena.nodes[b as usize]);
+        nb.allocated_size
+            .cmp(&na.allocated_size)
+            .then(nb.logical_size.cmp(&na.logical_size))
+            .then(a.cmp(&b))
+    });
+    ids
 }
 
 fn largest_files(arena: &DriveArena, k: usize) -> Vec<NodeId> {
     let mut files: Vec<NodeId> = (1..arena.nodes.len() as NodeId)
         .filter(|&id| {
             let n = &arena.nodes[id as usize];
-            !n.is_dir() && !n.is_deleted() && n.flags & FLAG_HARDLINK_DUP == 0 && arena.is_attached(id)
+            !n.is_dir()
+                && !n.is_deleted()
+                && n.flags & (FLAG_HARDLINK_DUP | FLAG_UNDELETED) == 0
+                && arena.is_attached(id)
         })
         .collect();
     let by_size = |a: &NodeId, b: &NodeId| {
@@ -459,6 +528,32 @@ mod tests {
         file(&mut a, 0, "notes.txt", 100);
         a.finalize_hierarchy();
         assert_eq!(names(&a, &analyze(&a), Category::Installers), vec!["tool-setup.msi"]);
+    }
+
+    #[test]
+    fn permanently_deleted_files_are_listed_but_never_counted_elsewhere() {
+        let mut a = sample();
+        let me = a.children(0).iter().copied().find(|&c| a.node_name(c) == "Users").unwrap();
+        let big = a.push_undeleted(me, "gone.bin", 90_000, 90_112, 0, 77);
+        let part = a.push_undeleted(me, "half.doc", 10, 4_096, crate::arena::FLAG_PARTIAL, 78);
+        a.push_undeleted(me, "folder", 0, 0, FLAG_DIR, 79);
+        let before = (a.nodes[0].allocated_size, a.nodes[0].file_count);
+        let ins = analyze(&a);
+        let g = ins.group(Category::Deleted).expect("group");
+        assert_eq!(g.items, vec![big, part], "files only, largest first");
+        assert_eq!((ins.deleted_allocated, ins.deleted_count), (94_208, 2));
+        assert_eq!(ins.group_total(&a, Category::Deleted, true), (94_208, 2));
+        assert!(!ins.largest_files.contains(&big));
+        assert!(a.search("gone", 10).is_empty());
+        assert_eq!((a.nodes[0].allocated_size, a.nodes[0].file_count), before);
+        assert!(!Category::Deleted.deletable());
+        // Groups stay in Category::ALL order.
+        let order: Vec<_> = ins.groups.iter().map(|g| g.category).collect();
+        let mut sorted = order.clone();
+        sorted.sort();
+        assert_eq!(order, sorted);
+        a.mark_deleted_and_subtract(big);
+        assert!(!a.nodes[big as usize].is_deleted(), "undeleted nodes are not trashable");
     }
 
     #[test]

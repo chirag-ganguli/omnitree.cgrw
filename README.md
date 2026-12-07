@@ -29,6 +29,8 @@ OmniTree shows what is using space on a drive, as a sortable folder tree and an 
 
 - **Folder tree and treemap.** Every folder is sorted largest first, with its share of the drive, allocated size, logical size and file count. Click a column header to sort by name, size or file count. The treemap uses the same colours as the file-type panel; click to select, double-click to zoom in, right-click to zoom out, or click any folder in the breadcrumb above it.
 - **Cleanup suggestions.** After each scan, OmniTree groups data that's usually safe to remove: package and build caches (`node_modules`, `npm-cache`, Rust `target`, Python and Gradle caches), browser and app caches, temp folders, crash dumps, large logs and installers left in Downloads. Each category shows its total and says whether to delete it here or through Windows / macOS (Recycle Bin, old Windows installations, page and swap files).
+- **Permanently deleted files (Windows, NTFS, administrator).** The Cleanup tab has a *Permanently deleted (recoverable)* category for files that were deleted for good (not in the Recycle Bin) but whose data is still on the drive. OmniTree reads freed `$MFT` records and checks the volume's cluster bitmap, so it lists only files with at least some clusters still unused. Files with some clusters reused are marked ⚠ and may recover damaged. Select a file and click **Recover…** to copy it to a folder you pick. Pick a different drive: saving to the same one can overwrite other deleted files. Compressed and encrypted files are not listed. These files never count towards folder sizes, the treemap or search.
+- **System space, one click.** The *System space* tab lists space the operating system keeps for itself, with a button that cleans each item up after a plain-language confirmation. Nothing opens a console window. Windows: Recycle Bin, restore points, Windows Update downloads, shared update files, old update leftovers, the previous Windows version, the hibernation file and Docker. macOS: Trash, temporary Time Machine backups (asks for your password), old iOS simulators, Docker, and Xcode archives, Mail attachment copies, Messages photos and files, iPhone and iPad backups and Xcode device files (these go to the Trash). Docker cleanup never touches volumes. Sizes come from the scan, so scan a whole drive to see them. *Other system data* shows used space that can't be attributed to files. After a cleanup OmniTree reports how much space was freed and rescans.
 - **Largest files.** One list of the 1,000 biggest files anywhere in the scan, whatever folder they're in.
 - **True on-disk size.** Switch between *allocated* size (clusters actually used, so compressed, sparse and cloud-only files show their real cost) and *logical* size. Hardlinked files are counted once.
 - **Any attached drive.** Internal disks, USB hard drives and SSDs, SD cards and network shares are listed with their name, type, file system and capacity. Drives plugged in while OmniTree is open appear automatically.
@@ -79,7 +81,7 @@ OmniTree builds and runs on Linux using the portable scanner, but it isn't packa
 
 Pick a drive from the drop-down (or click **Scan folder…** for a single folder) and click **Scan**. You can also pass a folder on the command line, for example `omnitree D:\Projects`, to scan it at startup.
 
-Switch between **Folders**, **Largest files** and **Cleanup** with the tabs under the toolbar.
+Switch between **Folders**, **Largest files**, **Cleanup** and **System space** with the tabs under the toolbar.
 
 | Action | How |
 | --- | --- |
@@ -91,7 +93,7 @@ Switch between **Folders**, **Largest files** and **Cleanup** with the tabs unde
 | Find an item in the tree | Click it in the treemap, or double-click it in search results, Largest files or Cleanup |
 | Open, reveal, copy path, move to Trash | Right-click an item, or use the buttons under the table |
 | Move the selection to the Trash | <kbd>Delete</kbd> (asks for confirmation) |
-| Switch views | <kbd>Ctrl</kbd>+<kbd>1</kbd> Folders, <kbd>Ctrl</kbd>+<kbd>2</kbd> Largest files, <kbd>Ctrl</kbd>+<kbd>3</kbd> Cleanup (<kbd>⌘</kbd> on macOS) |
+| Switch views | <kbd>Ctrl</kbd>+<kbd>1</kbd> Folders, <kbd>Ctrl</kbd>+<kbd>2</kbd> Largest files, <kbd>Ctrl</kbd>+<kbd>3</kbd> Cleanup, <kbd>Ctrl</kbd>+<kbd>4</kbd> System space (<kbd>⌘</kbd> on macOS) |
 | Search | <kbd>Ctrl</kbd>+<kbd>F</kbd> (<kbd>⌘</kbd>+<kbd>F</kbd> on macOS); <kbd>Esc</kbd> clears it |
 | Rescan | <kbd>F5</kbd> or **Rescan** |
 | Check for updates | **ℹ** button in the toolbar |

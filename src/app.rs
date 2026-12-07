@@ -66,12 +66,23 @@ enum UpdateMsg {
 
 type ScanResult = Result<(DriveArena, Insights), String>;
 type TrashResult = (NodeId, PathBuf, Result<(), String>);
+/// `(saved path, bytes written, bytes lost to reused clusters)` or an error message.
+type RecoverResult = Result<(PathBuf, u64, u64), String>;
+
+/// The *Recover* dialog for a permanently deleted file.
+struct RecoverDialog {
+    id: NodeId,
+    /// A folder the user picked on the same drive as the file, awaiting a second confirmation.
+    same_drive_dest: Option<PathBuf>,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum View {
     Tree,
     Largest,
     Cleanup,
+    /// Space the operating system keeps for itself, with one-click cleanups.
+    System,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -109,6 +120,8 @@ enum Action {
     Zoom(NodeId),
     ShowInTree(NodeId),
     Trash(NodeId),
+    Recover(NodeId),
+    SystemTask(usize),
     Sort(SortKey),
     SetView(View),
     SetCategory(Category),
@@ -218,6 +231,12 @@ pub struct OmniTreeApp {
     trash_rx: Option<Receiver<TrashResult>>,
     status_msg: String,
     pending_delete: Option<NodeId>,
+    recover_dialog: Option<RecoverDialog>,
+    recover_rx: Option<Receiver<RecoverResult>>,
+    pending_system: Option<usize>,
+    system_rx: Option<Receiver<(String, Result<(), String>)>>,
+    system_busy: Option<String>,
+    system_free_before: Option<u64>,
     volume_space: Option<(u64, u64)>,
 
     // Self-update
@@ -267,6 +286,12 @@ impl OmniTreeApp {
             trash_rx: None,
             status_msg: "Select a drive or folder and click Scan.".to_string(),
             pending_delete: None,
+            recover_dialog: None,
+            recover_rx: None,
+            pending_system: None,
+            system_rx: None,
+            system_busy: None,
+            system_free_before: None,
             volume_space: None,
             update_state: UpdateState::Idle,
             update_rx: None,
@@ -361,6 +386,53 @@ impl OmniTreeApp {
                 Err(crossbeam_channel::TryRecvError::Disconnected) => {
                     self.trash_rx = None;
                     self.status_msg = "Move to Trash failed unexpectedly".into();
+                }
+            }
+        }
+
+        // System cleanup finished?
+        if let Some(rx) = &self.system_rx {
+            match rx.try_recv() {
+                Ok((title, result)) => {
+                    self.system_rx = None;
+                    self.finish_system_task(title, result);
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                }
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    self.system_rx = None;
+                    self.system_busy = None;
+                    self.status_msg = "The cleanup stopped unexpectedly.".into();
+                }
+            }
+        }
+
+        // Recovery finished?
+        if let Some(rx) = &self.recover_rx {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.recover_rx = None;
+                    self.status_msg = match result {
+                        Ok((path, bytes, 0)) => {
+                            format!("Recovered {} ({}) to {}", file_label(&path), format_bytes(bytes), path.display())
+                        }
+                        Ok((path, bytes, lost)) => format!(
+                            "Recovered {} to {}, but {} of its {} had been overwritten and was replaced with zeros. Expect damage.",
+                            file_label(&path),
+                            path.display(),
+                            format_bytes(lost),
+                            format_bytes(bytes)
+                        ),
+                        Err(e) => format!("Recovery failed: {}", e),
+                    };
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                }
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    self.recover_rx = None;
+                    self.status_msg = "Recovery failed unexpectedly".into();
                 }
             }
         }
@@ -567,6 +639,12 @@ impl OmniTreeApp {
                     format_duration_ms(ms),
                     arena.scanner_backend
                 );
+                if found.deleted_count > 0 {
+                    self.status_msg.push_str(&format!(
+                        " • {} permanently deleted files can still be recovered (Cleanup tab)",
+                        format_count(found.deleted_count as u64)
+                    ));
+                }
                 if skipped > 0 {
                     self.status_msg.push_str(&format!(
                         " • {} unreadable entries skipped",
@@ -586,6 +664,8 @@ impl OmniTreeApp {
                 self.selected_node = Some(0);
                 self.highlighted_ext = None;
                 self.pending_delete = None;
+                self.recover_dialog = None;
+                self.pending_system = None;
                 self.cleanup_category = None;
                 // Node ids from the previous arena are meaningless now.
                 self.refresh_search();
@@ -645,6 +725,7 @@ impl OmniTreeApp {
         }
         match self.view {
             View::Tree => None,
+            View::System => Some(Vec::new()),
             View::Largest => Some(self.insights.largest_files.clone()),
             View::Cleanup => Some(
                 self.cleanup_category
@@ -739,6 +820,9 @@ impl OmniTreeApp {
     fn set_treemap_root(&mut self, id: NodeId) {
         let Some(arena) = &self.arena else { return };
         let node = &arena.nodes[id as usize];
+        if node.flags & crate::arena::FLAG_UNDELETED != 0 {
+            return;
+        }
         let target = if node.is_dir() { id } else { node.parent };
         if target != INVALID_NODE && target != self.treemap_root {
             self.treemap_root = target;
@@ -774,12 +858,25 @@ impl OmniTreeApp {
                 Action::Collapse(id) => rebuild |= self.expanded_dirs.remove(&id),
                 Action::Zoom(id) => self.set_treemap_root(id),
                 Action::ShowInTree(id) => {
+                    if self.is_undeleted(id) {
+                        continue; // not part of the folder tree
+                    }
                     self.reveal_in_tree(id);
                     rebuild = false; // reveal_in_tree already rebuilt
                 }
                 Action::Trash(id) => {
-                    if id != 0 && self.trash_rx.is_none() {
+                    if id != 0 && self.trash_rx.is_none() && !self.is_undeleted(id) {
                         self.pending_delete = Some(id);
+                    }
+                }
+                Action::Recover(id) => {
+                    if self.is_undeleted(id) && self.recover_rx.is_none() {
+                        self.recover_dialog = Some(RecoverDialog { id, same_drive_dest: None });
+                    }
+                }
+                Action::SystemTask(i) => {
+                    if self.system_rx.is_none() && self.scan_rx.is_none() && i < self.insights.system.items.len() {
+                        self.pending_system = Some(i);
                     }
                 }
                 Action::Sort(key) => {
@@ -826,12 +923,7 @@ impl OmniTreeApp {
     /// The largest category that's safe to clean, else the largest overall.
     fn default_cleanup_category(&self) -> Option<Category> {
         let arena = self.arena.as_ref()?;
-        let size = |c: Category| {
-            self.insights
-                .group(c)
-                .map(|g| insights::live_total(arena, &g.items, true).0)
-                .unwrap_or(0)
-        };
+        let size = |c: Category| self.insights.group_total(arena, c, true).0;
         let groups = || self.insights.groups.iter().map(|g| g.category);
         groups()
             .filter(|c| c.deletable())
@@ -840,7 +932,11 @@ impl OmniTreeApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
-        if self.pending_delete.is_some() || self.show_update_window {
+        if self.pending_delete.is_some()
+            || self.recover_dialog.is_some()
+            || self.pending_system.is_some()
+            || self.show_update_window
+        {
             return; // Dialogs own the keyboard
         }
         let pressed = |k: Key| ctx.input(|i| i.key_pressed(k));
@@ -853,7 +949,7 @@ impl OmniTreeApp {
             ctx.memory_mut(|m| m.request_focus(egui::Id::new(SEARCH_BOX_ID)));
         }
         if self.arena.is_some() {
-            for (key, view) in [(Key::Num1, View::Tree), (Key::Num2, View::Largest), (Key::Num3, View::Cleanup)] {
+            for (key, view) in [(Key::Num1, View::Tree), (Key::Num2, View::Largest), (Key::Num3, View::Cleanup), (Key::Num4, View::System)] {
                 if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, key)) {
                     self.apply(vec![Action::SetView(view)]);
                     return;
@@ -952,6 +1048,7 @@ impl OmniTreeApp {
             (false, View::Tree) => "omnitree_folder.csv",
             (false, View::Largest) => "omnitree_largest_files.csv",
             (false, View::Cleanup) => "omnitree_cleanup.csv",
+            (false, View::System) => "omnitree_system.csv",
         };
         let Some(save_path) = rfd::FileDialog::new()
             .set_file_name(default_name)
@@ -993,10 +1090,20 @@ impl OmniTreeApp {
 
     /// True when the node belongs to a cleanup category that must be handled by the OS.
     fn is_protected(&self, id: NodeId) -> bool {
+        if self.is_undeleted(id) {
+            return true; // nothing on disk to trash
+        }
         self.insights
             .groups
             .iter()
-            .any(|g| !g.category.deletable() && g.items.contains(&id))
+            .any(|g| !g.category.deletable() && g.category != Category::Deleted && g.items.contains(&id))
+    }
+
+    /// True for files found only as freed NTFS records (see `Category::Deleted`).
+    fn is_undeleted(&self, id: NodeId) -> bool {
+        self.arena
+            .as_ref()
+            .is_some_and(|a| a.nodes[id as usize].flags & crate::arena::FLAG_UNDELETED != 0)
     }
 
     /// Modal confirmation shown before anything is moved to the Trash.
@@ -1060,6 +1167,132 @@ impl OmniTreeApp {
         } else if cancelled {
             self.pending_delete = None;
         }
+    }
+
+    /// Modal dialog for copying a permanently deleted file back out of the drive.
+    fn show_recover_dialog(&mut self, ctx: &egui::Context) {
+        let Some(dialog) = &self.recover_dialog else { return };
+        let id = dialog.id;
+        let same_drive_dest = dialog.same_drive_dest.clone();
+        let Some(arena) = &self.arena else {
+            self.recover_dialog = None;
+            return;
+        };
+        let node = arena.nodes[id as usize];
+        let name = arena.node_name(id).to_string();
+        let path = arena.full_path(id);
+        let partial = node.flags & crate::arena::FLAG_PARTIAL != 0;
+        let drive = drive_letter_of(&arena.root_path);
+
+        enum Choice {
+            None,
+            Pick,
+            Confirm(PathBuf),
+            Cancel,
+        }
+        let mut choice = Choice::None;
+        egui::Window::new("Recover deleted file")
+            .collapsible(false)
+            .resizable(false)
+            .min_width(400.0)
+            .max_width(540.0)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(RichText::new(&name).strong());
+                ui.add(egui::Label::new(RichText::new(path.to_string_lossy()).monospace().color(TEXT_DIM)).wrap());
+                ui.add_space(4.0);
+                ui.label(format!("{} • deleted for good (not in the Recycle Bin)", format_bytes(node.logical_size)));
+                if partial {
+                    ui.colored_label(
+                        Color32::from_rgb(230, 180, 90),
+                        "⚠ Some of this file's space has been reused. The recovered copy may be damaged.",
+                    );
+                }
+                ui.add_space(6.0);
+                match &same_drive_dest {
+                    None => {
+                        ui.add(
+                            egui::Label::new(
+                                "Choose where to save the copy. Pick a folder on a different drive if you can: writing to this one can overwrite other deleted files.",
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Choose folder...").clicked() {
+                                choice = Choice::Pick;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                choice = Choice::Cancel;
+                            }
+                        });
+                    }
+                    Some(dest) => {
+                        ui.colored_label(
+                            Color32::from_rgb(230, 180, 90),
+                            format!(
+                                "⚠ {} is on the same drive. Saving there can permanently destroy other deleted files you may want to recover.",
+                                dest.display()
+                            ),
+                        );
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if ui.button(RichText::new("Recover here anyway").color(Color32::LIGHT_RED)).clicked() {
+                                choice = Choice::Confirm(dest.clone());
+                            }
+                            if ui.button("Choose another folder...").clicked() {
+                                choice = Choice::Pick;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                choice = Choice::Cancel;
+                            }
+                        });
+                    }
+                }
+            });
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            choice = Choice::Cancel;
+        }
+
+        match choice {
+            Choice::None => {}
+            Choice::Cancel => self.recover_dialog = None,
+            Choice::Pick => {
+                if let Some(dest) = rfd::FileDialog::new().set_title("Save recovered file to").pick_folder() {
+                    if drive.is_some() && drive_letter_of(&dest) == drive {
+                        if let Some(d) = &mut self.recover_dialog {
+                            d.same_drive_dest = Some(dest);
+                        }
+                    } else {
+                        self.recover_dialog = None;
+                        self.start_recover(ctx, id, dest);
+                    }
+                }
+            }
+            Choice::Confirm(dest) => {
+                self.recover_dialog = None;
+                self.start_recover(ctx, id, dest);
+            }
+        }
+    }
+
+    fn start_recover(&mut self, ctx: &egui::Context, id: NodeId, dest: PathBuf) {
+        let Some(arena) = &self.arena else { return };
+        let name = arena.node_name(id).to_string();
+        let record = arena.mft_records.get(&id).copied();
+        let drive = drive_letter_of(&arena.root_path);
+        let (Some(record), Some(drive)) = (record, drive) else {
+            self.status_msg = "Recovery needs a scan of a whole NTFS drive.".into();
+            return;
+        };
+        let (tx, rx) = unbounded();
+        self.recover_rx = Some(rx);
+        self.status_msg = format!("Recovering {}...", name);
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(recover_file(drive, record, &name, &dest));
+            ctx.request_repaint();
+        });
     }
 
     fn finish_trash(&mut self, id: NodeId, path: PathBuf, result: Result<(), String>) {
@@ -1128,6 +1361,8 @@ impl eframe::App for OmniTreeApp {
         }
 
         self.show_delete_confirmation(&ctx);
+        self.show_recover_dialog(&ctx);
+        self.show_system_confirmation(&ctx);
         self.render_update_window(&ctx);
 
         egui::CentralPanel::default().show(ui, |ui| {
@@ -1231,6 +1466,7 @@ impl OmniTreeApp {
                 .filter(|g| g.category.deletable())
                 .map(|g| insights::live_total(arena, &g.items, self.use_allocated_size).0)
                 .sum();
+            let system_total: u64 = self.insights.system.items.iter().filter_map(|i| i.bytes).sum();
             ui.add_space(2.0);
             ui.horizontal(|ui| {
                 let not_searching = !self.searching();
@@ -1250,6 +1486,15 @@ impl OmniTreeApp {
                             "Cleanup".to_string()
                         },
                         "Caches, temp files, dumps and leftovers that are usually safe to remove (Ctrl+3)".to_string(),
+                    ),
+                    (
+                        View::System,
+                        if system_total > 0 {
+                            format!("System space · {}", format_bytes(system_total))
+                        } else {
+                            "System space".to_string()
+                        },
+                        "Space Windows or macOS keeps for itself, with one-click cleanup (Ctrl+4)".to_string(),
                     ),
                 ] {
                     if ui
@@ -1462,10 +1707,151 @@ impl OmniTreeApp {
 
     fn render_main(&mut self, ui: &mut egui::Ui) {
         let mut actions = Vec::new();
+        if self.view == View::System && !self.searching() {
+            self.render_system_panel(ui, &mut actions);
+            self.apply(actions);
+            return;
+        }
         self.render_view_banner(ui, &mut actions);
         self.render_table(ui, &mut actions);
         self.render_selection_bar(ui, &mut actions);
         self.apply(actions);
+    }
+
+    /// The "System space" tab: what the OS keeps for itself, each with a one-click cleanup.
+    fn render_system_panel(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let Some(arena) = &self.arena else { return };
+        let sys = &self.insights.system;
+        let busy = self.system_busy.is_some() || self.scan_rx.is_some();
+        if let Some(title) = &self.system_busy {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new());
+                ui.label(RichText::new(format!("Working on: {}. Please wait...", title)).strong());
+            });
+            ui.add_space(4.0);
+        }
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            if sys.items.is_empty() {
+                let whole_drive = arena.root_path.parent().is_none();
+                ui.add_space(12.0);
+                ui.label(
+                    RichText::new(if whole_drive {
+                        "Nothing the system is keeping for itself was found on this drive."
+                    } else {
+                        "Scan a whole drive to see the space Windows or macOS keeps for itself."
+                    })
+                    .color(TEXT_DIM),
+                );
+            }
+            for (i, item) in sys.items.iter().enumerate() {
+                ui.group(|ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&item.title).strong().size(15.0));
+                        if let Some(b) = item.bytes {
+                            ui.label(RichText::new(format_bytes(b)).monospace().color(ACCENT));
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add_enabled(!busy, egui::Button::new(item.button)).clicked() {
+                                actions.push(Action::SystemTask(i));
+                            }
+                        });
+                    });
+                    ui.add(egui::Label::new(RichText::new(&item.detail).color(TEXT_DIM)).wrap());
+                });
+                ui.add_space(4.0);
+            }
+            if sys.other_bytes >= crate::system_space::OTHER_MIN_BYTES {
+                ui.group(|ui| {
+                    ui.set_width(ui.available_width());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("Other system data").strong().size(15.0));
+                        ui.label(RichText::new(format_bytes(sys.other_bytes)).monospace().color(ACCENT));
+                    });
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("Space your system uses for its own bookkeeping and hidden data. It can't be listed file by file, and the system manages it for you.")
+                                .color(TEXT_DIM),
+                        )
+                        .wrap(),
+                    );
+                });
+            }
+        });
+    }
+
+    /// Modal confirmation before a system cleanup runs.
+    fn show_system_confirmation(&mut self, ctx: &egui::Context) {
+        let Some(idx) = self.pending_system else { return };
+        let Some(item) = self.insights.system.items.get(idx).cloned() else {
+            self.pending_system = None;
+            return;
+        };
+        let (mut confirmed, mut cancelled) = (false, false);
+        egui::Window::new(item.button)
+            .collapsible(false)
+            .resizable(false)
+            .min_width(400.0)
+            .max_width(540.0)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(RichText::new(&item.title).strong());
+                if let Some(b) = item.bytes {
+                    ui.label(format!("Frees up to {}", format_bytes(b)));
+                }
+                ui.add_space(4.0);
+                ui.add(egui::Label::new(&item.detail).wrap());
+                ui.add_space(4.0);
+                ui.add(egui::Label::new(RichText::new(format!("⚠ {}", item.warning)).color(Color32::from_rgb(230, 180, 90))).wrap());
+                if item.slow {
+                    ui.small("This can take a few minutes. Keep OmniTree open.");
+                }
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button(RichText::new(item.button).color(Color32::LIGHT_RED)).clicked() {
+                        confirmed = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancelled = true;
+                    }
+                });
+            });
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            cancelled = true;
+        }
+        if confirmed {
+            self.pending_system = None;
+            let Some(arena) = &self.arena else { return };
+            self.system_free_before = crate::scanner::volume_space(&arena.root_path).map(|v| v.1);
+            let (tx, rx) = unbounded();
+            self.system_rx = Some(rx);
+            self.system_busy = Some(item.title.clone());
+            self.status_msg = format!("Working on: {}...", item.title);
+            let ctx = ctx.clone();
+            thread::spawn(move || {
+                let _ = tx.send((item.title, crate::system_space::run(&item.task)));
+                ctx.request_repaint();
+            });
+        } else if cancelled {
+            self.pending_system = None;
+        }
+    }
+
+    fn finish_system_task(&mut self, title: String, result: Result<(), String>) {
+        self.system_busy = None;
+        let freed = self.arena.as_ref().and_then(|a| {
+            let after = crate::scanner::volume_space(&a.root_path)?.1;
+            Some(after.saturating_sub(self.system_free_before?))
+        });
+        self.status_msg = match result {
+            Ok(()) => match freed {
+                Some(b) if b >= 1 << 20 => format!("Done: {}. About {} freed.", title, format_bytes(b)),
+                _ => format!("Done: {}.", title),
+            },
+            Err(e) => format!("{}: {}", title, e),
+        };
+        // Sizes and the whole tree changed; show the real picture.
+        self.rescan();
     }
 
     /// One line (or the category picker) above the table explaining what it shows.
@@ -1497,7 +1883,7 @@ impl OmniTreeApp {
             return;
         }
         match self.view {
-            View::Tree => {}
+            View::Tree | View::System => {}
             View::Largest => {
                 ui.label(
                     RichText::new(format!(
@@ -1515,11 +1901,15 @@ impl OmniTreeApp {
                 }
                 ui.horizontal_wrapped(|ui| {
                     for g in &self.insights.groups {
-                        let (bytes, count) = insights::live_total(arena, &g.items, self.use_allocated_size);
+                        let (bytes, count) = self.insights.group_total(arena, g.category, self.use_allocated_size);
                         if count == 0 {
                             continue;
                         }
-                        let label = format!("{}  {}", g.category.label(), format_bytes(bytes));
+                        let label = if g.category == Category::Deleted {
+                            format!("{}  {} files", g.category.label(), format_count(count as u64))
+                        } else {
+                            format!("{}  {}", g.category.label(), format_bytes(bytes))
+                        };
                         let mut text = RichText::new(label);
                         if !g.category.deletable() {
                             text = text.color(TEXT_DIM);
@@ -1535,7 +1925,9 @@ impl OmniTreeApp {
                 });
                 if let Some(c) = self.cleanup_category {
                     let mut text = RichText::new(c.description()).color(TEXT_DIM);
-                    if !c.deletable() {
+                    if c == Category::Deleted {
+                        text = RichText::new(c.description()).color(Color32::from_rgb(120, 200, 150));
+                    } else if !c.deletable() {
                         text = RichText::new(format!("⚠ {}", c.description())).color(Color32::from_rgb(230, 180, 90));
                     }
                     ui.add(egui::Label::new(text).wrap());
@@ -1688,7 +2080,15 @@ impl OmniTreeApp {
                 }
                 x += 22.0;
                 let available = (cols.name.1 - x).max(0.0);
-                let name = arena.node_name(id);
+                let undeleted = node.flags & crate::arena::FLAG_UNDELETED != 0;
+                let partial = node.flags & crate::arena::FLAG_PARTIAL != 0;
+                let name_with_mark;
+                let name = if partial {
+                    name_with_mark = format!("{} ⚠", arena.node_name(id));
+                    name_with_mark.as_str()
+                } else {
+                    arena.node_name(id)
+                };
                 let measure = |s: &str| text_width(&painter, s, &name_font);
                 if flat {
                     // Name first, then the folder it lives in, dimmed and shortened in the middle.
@@ -1745,7 +2145,10 @@ impl OmniTreeApp {
                     actions.push(Action::Toggle(id));
                     actions.push(Action::Select(id));
                 } else if resp.double_clicked() {
-                    if flat {
+                    if undeleted {
+                        actions.push(Action::Select(id));
+                        actions.push(Action::Recover(id));
+                    } else if flat {
                         actions.push(Action::ShowInTree(id));
                     } else if node.is_dir() {
                         actions.push(Action::Toggle(id));
@@ -1768,9 +2171,33 @@ impl OmniTreeApp {
                         line.push_str(&format!(" • {} files", format_count(node.file_count as u64)));
                     }
                     ui.label(line);
+                    if undeleted {
+                        ui.label(if partial {
+                            "Permanently deleted. Part of its space has been reused, so a recovered copy may be damaged."
+                        } else {
+                            "Permanently deleted. Its data is still on the drive."
+                        });
+                    }
                 });
                 resp.context_menu(|ui| {
                     let path = arena.full_path(id);
+                    if undeleted {
+                        if ui.add_enabled(self.recover_rx.is_none(), egui::Button::new("Recover to...")).clicked() {
+                            actions.push(Action::Select(id));
+                            actions.push(Action::Recover(id));
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Copy original path").clicked() {
+                            ui.ctx().copy_text(path.to_string_lossy().into_owned());
+                            ui.close();
+                        }
+                        if ui.button("Copy name").clicked() {
+                            ui.ctx().copy_text(arena.node_name(id).to_string());
+                            ui.close();
+                        }
+                        return;
+                    }
                     if ui.button("Open").clicked() {
                         open_in_os(&path);
                         ui.close();
@@ -1838,7 +2265,16 @@ impl OmniTreeApp {
         );
         let ui = &mut child;
         let protected = self.is_protected(id);
-        if id != 0 {
+        let undeleted = node.flags & crate::arena::FLAG_UNDELETED != 0;
+        if undeleted {
+            let b = ui.add_enabled(
+                self.recover_rx.is_none(),
+                egui::Button::new(RichText::new("Recover...").color(Color32::from_rgb(120, 220, 140))).small(),
+            );
+            if b.on_hover_text("Copy this permanently deleted file back out of the drive").clicked() {
+                actions.push(Action::Recover(id));
+            }
+        } else if id != 0 {
             let b = ui.add_enabled(
                 !protected && self.trash_rx.is_none(),
                 egui::Button::new(RichText::new("Move to Trash").color(Color32::LIGHT_RED)).small(),
@@ -1850,10 +2286,10 @@ impl OmniTreeApp {
         if ui.small_button("Copy path").clicked() {
             ui.ctx().copy_text(path.to_string_lossy().into_owned());
         }
-        if ui.small_button("Reveal").on_hover_text(REVEAL_LABEL).clicked() {
+        if !undeleted && ui.small_button("Reveal").on_hover_text(REVEAL_LABEL).clicked() {
             reveal_in_os(&path);
         }
-        if self.is_flat() && ui.small_button("Show in tree").clicked() {
+        if !undeleted && self.is_flat() && ui.small_button("Show in tree").clicked() {
             actions.push(Action::ShowInTree(id));
         }
         let mut detail = format_bytes(if self.use_allocated_size { node.allocated_size } else { node.logical_size });
@@ -2279,6 +2715,29 @@ pub fn format_bytes(bytes: u64) -> String {
         idx += 1;
     }
     format!("{:.2} {}", val, UNITS[idx])
+}
+
+/// Upper-case drive letter of a `C:\...` path, if it has one.
+fn drive_letter_of(path: &std::path::Path) -> Option<char> {
+    let b = path.to_str()?.as_bytes();
+    (b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic()).then(|| (b[0] as char).to_ascii_uppercase())
+}
+
+fn file_label(path: &std::path::Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+#[cfg(windows)]
+fn recover_file(drive: char, record: u64, name: &str, dest: &std::path::Path) -> RecoverResult {
+    crate::scanner::windows::recover_deleted_file(drive, record, name, dest)
+        .map(|r| (r.path, r.bytes, r.lost_bytes))
+}
+
+#[cfg(not(windows))]
+fn recover_file(_drive: char, _record: u64, _name: &str, _dest: &std::path::Path) -> RecoverResult {
+    Err("Recovering deleted files is only available on Windows (NTFS).".into())
 }
 
 fn open_in_os(path: &std::path::Path) {
