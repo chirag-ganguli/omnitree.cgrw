@@ -39,6 +39,8 @@ const ROW_H: f32 = 22.0;
 const HEADER_H: f32 = 24.0;
 const SELECTION_BAR_H: f32 = 30.0;
 const INDENT: f32 = 16.0;
+/// Width of the checkbox column at the left of the table.
+const CHECK_W: f32 = 22.0;
 
 const TEXT: Color32 = Color32::from_gray(232);
 const TEXT_DIM: Color32 = Color32::from_gray(150);
@@ -65,13 +67,16 @@ enum UpdateMsg {
 }
 
 type ScanResult = Result<(DriveArena, Insights), String>;
-type TrashResult = (NodeId, PathBuf, Result<(), String>);
+/// One entry per item that was sent to the Trash.
+type TrashResult = Vec<(NodeId, PathBuf, Result<(), String>)>;
 /// `(saved path, bytes written, bytes lost to reused clusters)` or an error message.
-type RecoverResult = Result<(PathBuf, u64, u64), String>;
+type RecoverOne = Result<(PathBuf, u64, u64), String>;
+/// One entry per file, with the file's name.
+type RecoverResult = Vec<(String, RecoverOne)>;
 
-/// The *Recover* dialog for a permanently deleted file.
+/// The *Recover* dialog for one or more permanently deleted files.
 struct RecoverDialog {
-    id: NodeId,
+    ids: Vec<NodeId>,
     /// A folder the user picked on the same drive as the file, awaiting a second confirmation.
     same_drive_dest: Option<PathBuf>,
 }
@@ -121,6 +126,14 @@ enum Action {
     ShowInTree(NodeId),
     Trash(NodeId),
     Recover(NodeId),
+    /// Tick or untick one row (Ctrl/Cmd+click or its checkbox).
+    ToggleSelect(NodeId),
+    /// Select every row between the highlighted row and this one (Shift+click).
+    RangeSelect(NodeId),
+    SelectAll,
+    ClearSelection,
+    TrashSelected,
+    RecoverSelected,
     SystemTask(usize),
     Sort(SortKey),
     SetView(View),
@@ -185,7 +198,7 @@ impl Columns {
         let allocated = take(SIZE_W);
         let share = share.then(|| take(share_w));
         Columns {
-            name: (x0 + 6.0, right.max(x0 + 6.0)),
+            name: (x0 + 6.0 + CHECK_W, right.max(x0 + 6.0 + CHECK_W)),
             share,
             allocated,
             logical,
@@ -230,7 +243,9 @@ pub struct OmniTreeApp {
     scan_label: String,
     trash_rx: Option<Receiver<TrashResult>>,
     status_msg: String,
-    pending_delete: Option<NodeId>,
+    pending_delete: Option<Vec<NodeId>>,
+    /// Rows ticked for a bulk action. Empty means "just the highlighted row".
+    selection: FxHashSet<NodeId>,
     recover_dialog: Option<RecoverDialog>,
     recover_rx: Option<Receiver<RecoverResult>>,
     pending_system: Option<usize>,
@@ -286,6 +301,7 @@ impl OmniTreeApp {
             trash_rx: None,
             status_msg: "Select a drive or folder and click Scan.".to_string(),
             pending_delete: None,
+            selection: FxHashSet::default(),
             recover_dialog: None,
             recover_rx: None,
             pending_system: None,
@@ -376,9 +392,9 @@ impl OmniTreeApp {
         // Move-to-Trash finished?
         if let Some(rx) = &self.trash_rx {
             match rx.try_recv() {
-                Ok((id, path, result)) => {
+                Ok(results) => {
                     self.trash_rx = None;
-                    self.finish_trash(id, path, result);
+                    self.finish_trash(results);
                 }
                 Err(crossbeam_channel::TryRecvError::Empty) => {
                     ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -413,19 +429,7 @@ impl OmniTreeApp {
             match rx.try_recv() {
                 Ok(result) => {
                     self.recover_rx = None;
-                    self.status_msg = match result {
-                        Ok((path, bytes, 0)) => {
-                            format!("Recovered {} ({}) to {}", file_label(&path), format_bytes(bytes), path.display())
-                        }
-                        Ok((path, bytes, lost)) => format!(
-                            "Recovered {} to {}, but {} of its {} had been overwritten and was replaced with zeros. Expect damage.",
-                            file_label(&path),
-                            path.display(),
-                            format_bytes(lost),
-                            format_bytes(bytes)
-                        ),
-                        Err(e) => format!("Recovery failed: {}", e),
-                    };
+                    self.status_msg = recover_summary(&result);
                 }
                 Err(crossbeam_channel::TryRecvError::Empty) => {
                     ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -664,6 +668,7 @@ impl OmniTreeApp {
                 self.selected_node = Some(0);
                 self.highlighted_ext = None;
                 self.pending_delete = None;
+                self.selection.clear();
                 self.recover_dialog = None;
                 self.pending_system = None;
                 self.cleanup_category = None;
@@ -740,7 +745,17 @@ impl OmniTreeApp {
         self.searching() || self.view != View::Tree
     }
 
+    /// Rebuilds the table rows. Anything ticked that is no longer listed (a collapsed
+    /// folder, a changed search) is unticked, so a bulk action never touches hidden rows.
     fn rebuild_visible_rows(&mut self) {
+        self.build_rows();
+        if !self.selection.is_empty() {
+            let shown: FxHashSet<NodeId> = self.visible_rows.iter().map(|r| r.node_id).collect();
+            self.selection.retain(|id| shown.contains(id));
+        }
+    }
+
+    fn build_rows(&mut self) {
         self.visible_rows.clear();
         let Some(arena) = &self.arena else { return };
         let sort = self.sort;
@@ -812,6 +827,7 @@ impl OmniTreeApp {
 
     fn select_index(&mut self, idx: usize) {
         if let Some(row) = self.visible_rows.get(idx) {
+            self.selection.clear();
             self.selected_node = Some(row.node_id);
             self.scroll_request = Some(ScrollRequest::Reveal(idx));
         }
@@ -847,7 +863,55 @@ impl OmniTreeApp {
         let mut rebuild = false;
         for action in actions {
             match action {
-                Action::Select(id) => self.selected_node = Some(id),
+                Action::Select(id) => {
+                    self.selection.clear();
+                    self.selected_node = Some(id);
+                }
+                Action::ToggleSelect(id) => {
+                    if id != 0 {
+                        if self.selection.is_empty() {
+                            // The highlighted row becomes the first ticked row.
+                            if let Some(s) = self.selected_node.filter(|&s| s != 0 && s != id) {
+                                self.selection.insert(s);
+                            }
+                        }
+                        if !self.selection.remove(&id) {
+                            self.selection.insert(id);
+                        }
+                        self.selected_node = Some(id);
+                    }
+                }
+                Action::RangeSelect(id) => {
+                    let anchor = self.selected_row_index();
+                    let target = self.visible_rows.iter().position(|r| r.node_id == id);
+                    if let (Some(a), Some(t)) = (anchor.or(target), target) {
+                        let (lo, hi) = (a.min(t), a.max(t));
+                        self.selection = self.visible_rows[lo..=hi]
+                            .iter()
+                            .map(|r| r.node_id)
+                            .filter(|&n| n != 0)
+                            .collect();
+                        if anchor.is_none() {
+                            self.selected_node = Some(id);
+                        }
+                    }
+                }
+                Action::SelectAll => {
+                    self.selection = self.visible_rows.iter().map(|r| r.node_id).filter(|&n| n != 0).collect();
+                }
+                Action::ClearSelection => self.selection.clear(),
+                Action::TrashSelected => {
+                    let targets = self.trash_targets();
+                    if !targets.is_empty() && self.trash_rx.is_none() {
+                        self.pending_delete = Some(targets);
+                    }
+                }
+                Action::RecoverSelected => {
+                    let ids = self.recover_targets();
+                    if !ids.is_empty() && self.recover_rx.is_none() {
+                        self.recover_dialog = Some(RecoverDialog { ids, same_drive_dest: None });
+                    }
+                }
                 Action::Toggle(id) => {
                     if !self.expanded_dirs.remove(&id) {
                         self.expanded_dirs.insert(id);
@@ -866,12 +930,12 @@ impl OmniTreeApp {
                 }
                 Action::Trash(id) => {
                     if id != 0 && self.trash_rx.is_none() && !self.is_undeleted(id) {
-                        self.pending_delete = Some(id);
+                        self.pending_delete = Some(vec![id]);
                     }
                 }
                 Action::Recover(id) => {
                     if self.is_undeleted(id) && self.recover_rx.is_none() {
-                        self.recover_dialog = Some(RecoverDialog { id, same_drive_dest: None });
+                        self.recover_dialog = Some(RecoverDialog { ids: vec![id], same_drive_dest: None });
                     }
                 }
                 Action::SystemTask(i) => {
@@ -893,12 +957,14 @@ impl OmniTreeApp {
                         self.clear_search();
                     }
                     self.view = v;
+                    self.selection.clear();
                     if v == View::Cleanup && self.cleanup_category.is_none() {
                         self.cleanup_category = self.default_cleanup_category();
                     }
                     rebuild = true;
                 }
                 Action::SetCategory(c) => {
+                    self.selection.clear();
                     self.cleanup_category = Some(c);
                     rebuild = true;
                 }
@@ -965,6 +1031,14 @@ impl OmniTreeApp {
         if ctx.egui_wants_keyboard_input() || self.arena.is_none() {
             return; // Don't steal keys from the search box
         }
+        if pressed(Key::Escape) && !self.selection.is_empty() {
+            self.selection.clear();
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, Key::A)) {
+            self.apply(vec![Action::SelectAll]);
+            return;
+        }
 
         let rows = self.visible_rows.len();
         if rows == 0 {
@@ -1011,7 +1085,7 @@ impl OmniTreeApp {
                     actions.push(Action::ShowInTree(id));
                 }
             } else if pressed(Key::Delete) {
-                actions.push(Action::Trash(id));
+                actions.push(Action::TrashSelected);
             }
         }
         if pressed(Key::Backspace) {
@@ -1038,7 +1112,9 @@ impl OmniTreeApp {
     /// or the current list in the other views.
     fn export_csv(&mut self) {
         let Some(arena) = &self.arena else { return };
-        let ids: Vec<NodeId> = if self.is_flat() {
+        let ids: Vec<NodeId> = if self.selection.len() > 1 {
+            self.effective_selection() // export just what's ticked
+        } else if self.is_flat() {
             self.visible_rows.iter().map(|r| r.node_id).collect()
         } else {
             arena.children(self.treemap_root).to_vec()
@@ -1106,41 +1182,142 @@ impl OmniTreeApp {
             .is_some_and(|a| a.nodes[id as usize].flags & crate::arena::FLAG_UNDELETED != 0)
     }
 
+    // ------------------------------------------------------------------------------
+    // Selection (bulk actions)
+    // ------------------------------------------------------------------------------
+
+    /// Whether a row is highlighted: the ticked rows when there are any, else the current row.
+    fn is_selected(&self, id: NodeId) -> bool {
+        if self.selection.is_empty() {
+            self.selected_node == Some(id)
+        } else {
+            self.selection.contains(&id)
+        }
+    }
+
+    /// Ticked rows in table order, or just the highlighted row. Never includes the scan root.
+    fn effective_selection(&self) -> Vec<NodeId> {
+        if self.selection.is_empty() {
+            return self.selected_node.into_iter().filter(|&s| s != 0).collect();
+        }
+        self.visible_rows
+            .iter()
+            .map(|r| r.node_id)
+            .filter(|id| self.selection.contains(id))
+            .collect()
+    }
+
+    /// Full paths of the selected rows, one per line.
+    fn selected_paths_text(&self) -> String {
+        let Some(arena) = &self.arena else { return String::new() };
+        self.effective_selection()
+            .iter()
+            .map(|&id| arena.full_path(id).to_string_lossy().into_owned())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Drops every item that sits inside another item of the list, so a folder and its
+    /// contents are never counted or trashed twice.
+    fn top_level(&self, ids: Vec<NodeId>) -> Vec<NodeId> {
+        let Some(arena) = &self.arena else { return Vec::new() };
+        if ids.len() < 2 {
+            return ids;
+        }
+        let set: FxHashSet<NodeId> = ids.iter().copied().collect();
+        ids.into_iter()
+            .filter(|&id| {
+                let mut p = arena.nodes[id as usize].parent;
+                for _ in 0..4096 {
+                    if p == INVALID_NODE {
+                        break;
+                    }
+                    if set.contains(&p) {
+                        return false;
+                    }
+                    p = arena.nodes[p as usize].parent;
+                }
+                true
+            })
+            .collect()
+    }
+
+    /// What a bulk "Move to Trash" would act on: not protected, not already gone.
+    fn trash_targets(&self) -> Vec<NodeId> {
+        let Some(arena) = &self.arena else { return Vec::new() };
+        let ids = self
+            .effective_selection()
+            .into_iter()
+            .filter(|&id| !arena.nodes[id as usize].is_deleted() && !self.is_protected(id))
+            .collect();
+        self.top_level(ids)
+    }
+
+    /// Permanently deleted files within the selection.
+    fn recover_targets(&self) -> Vec<NodeId> {
+        self.effective_selection()
+            .into_iter()
+            .filter(|&id| self.is_undeleted(id))
+            .collect()
+    }
+
     /// Modal confirmation shown before anything is moved to the Trash.
     fn show_delete_confirmation(&mut self, ctx: &egui::Context) {
-        let Some(id) = self.pending_delete else { return };
+        let Some(ids) = self.pending_delete.clone() else { return };
         let Some(arena) = &self.arena else {
             self.pending_delete = None;
             return;
         };
-        let path = arena.full_path(id);
-        let node = arena.nodes[id as usize];
-        let name = arena.node_name(id).to_string();
+        if ids.is_empty() {
+            self.pending_delete = None;
+            return;
+        }
+        let paths: Vec<PathBuf> = ids.iter().map(|&i| arena.full_path(i)).collect();
+        let total: u64 = ids.iter().map(|&i| arena.nodes[i as usize].allocated_size).sum();
+        let files: u64 = ids.iter().map(|&i| arena.nodes[i as usize].file_count as u64).sum();
+        let any_dir = ids.iter().any(|&i| arena.nodes[i as usize].is_dir());
+        let first = ids[0];
+        let name = arena.node_name(first).to_string();
+        let first_is_dir = arena.nodes[first as usize].is_dir();
+        let many = ids.len() > 1;
+        let label = if many {
+            format!("{} items", format_count(ids.len() as u64))
+        } else {
+            name.clone()
+        };
 
         let mut confirmed = false;
         let mut cancelled = false;
-        egui::Window::new("Move to Trash?")
+        egui::Window::new(if many { "Move items to Trash?" } else { "Move to Trash?" })
             .collapsible(false)
             .resizable(false)
             .min_width(380.0)
             .max_width(520.0)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.label(RichText::new(format!("{}{}", name, if node.is_dir() { "  (folder)" } else { "" })).strong());
-                ui.add(egui::Label::new(RichText::new(path.to_string_lossy()).monospace().color(TEXT_DIM)).wrap());
+                if many {
+                    ui.label(RichText::new(format!("{} selected", label)).strong());
+                    for p in paths.iter().take(6) {
+                        ui.add(egui::Label::new(RichText::new(p.to_string_lossy()).monospace().color(TEXT_DIM)).truncate());
+                    }
+                    if paths.len() > 6 {
+                        ui.label(RichText::new(format!("...and {} more", paths.len() - 6)).color(TEXT_DIM));
+                    }
+                } else {
+                    ui.label(RichText::new(format!("{}{}", name, if first_is_dir { "  (folder)" } else { "" })).strong());
+                    ui.add(egui::Label::new(RichText::new(paths[0].to_string_lossy()).monospace().color(TEXT_DIM)).wrap());
+                }
                 ui.add_space(4.0);
-                let mut detail = format!("{} on disk", format_bytes(node.allocated_size));
-                if node.is_dir() {
-                    detail.push_str(&format!(" • {} files", format_count(node.file_count as u64)));
+                let mut detail = format!("{} on disk", format_bytes(total));
+                if any_dir {
+                    detail.push_str(&format!(" • {} files", format_count(files)));
                 }
                 ui.label(detail);
                 ui.small("You can restore it from the Recycle Bin / Trash.");
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui
-                        .button(RichText::new("Move to Trash").color(Color32::LIGHT_RED))
-                        .clicked()
-                    {
+                    let button = if many { format!("Move {} items to Trash", ids.len()) } else { "Move to Trash".to_string() };
+                    if ui.button(RichText::new(button).color(Color32::LIGHT_RED)).clicked() {
                         confirmed = true;
                     }
                     if ui.button("Cancel").clicked() {
@@ -1157,11 +1334,26 @@ impl OmniTreeApp {
             // Recycling a large folder can take seconds; never block the UI on it.
             let (tx, rx) = unbounded();
             self.trash_rx = Some(rx);
-            self.status_msg = format!("Moving {} to Trash...", name);
+            self.status_msg = format!("Moving {} to Trash...", label);
             let ctx = ctx.clone();
             thread::spawn(move || {
-                let result = trash::delete(&path).map_err(|e| e.to_string());
-                let _ = tx.send((id, path, result));
+                let results: TrashResult = match trash::delete_all(&paths) {
+                    Ok(()) => paths.into_iter().zip(ids).map(|(p, id)| (id, p, Ok(()))).collect(),
+                    // One item failed (or was already gone): find out which, item by item.
+                    Err(_) => paths
+                        .into_iter()
+                        .zip(ids)
+                        .map(|(p, id)| {
+                            let r = match trash::delete(&p) {
+                                Ok(()) => Ok(()),
+                                Err(_) if !p.exists() => Ok(()),
+                                Err(e) => Err(e.to_string()),
+                            };
+                            (id, p, r)
+                        })
+                        .collect(),
+                };
+                let _ = tx.send(results);
                 ctx.request_repaint();
             });
         } else if cancelled {
@@ -1169,19 +1361,28 @@ impl OmniTreeApp {
         }
     }
 
-    /// Modal dialog for copying a permanently deleted file back out of the drive.
+    /// Modal dialog for copying permanently deleted files back out of the drive.
     fn show_recover_dialog(&mut self, ctx: &egui::Context) {
         let Some(dialog) = &self.recover_dialog else { return };
-        let id = dialog.id;
+        let ids = dialog.ids.clone();
         let same_drive_dest = dialog.same_drive_dest.clone();
         let Some(arena) = &self.arena else {
             self.recover_dialog = None;
             return;
         };
-        let node = arena.nodes[id as usize];
-        let name = arena.node_name(id).to_string();
-        let path = arena.full_path(id);
-        let partial = node.flags & crate::arena::FLAG_PARTIAL != 0;
+        if ids.is_empty() {
+            self.recover_dialog = None;
+            return;
+        }
+        let first = ids[0];
+        let name = arena.node_name(first).to_string();
+        let path = arena.full_path(first);
+        let total: u64 = ids.iter().map(|&i| arena.nodes[i as usize].logical_size).sum();
+        let partial = ids
+            .iter()
+            .filter(|&&i| arena.nodes[i as usize].flags & crate::arena::FLAG_PARTIAL != 0)
+            .count();
+        let many = ids.len() > 1;
         let drive = drive_letter_of(&arena.root_path);
 
         enum Choice {
@@ -1191,21 +1392,29 @@ impl OmniTreeApp {
             Cancel,
         }
         let mut choice = Choice::None;
-        egui::Window::new("Recover deleted file")
+        egui::Window::new(if many { "Recover deleted files" } else { "Recover deleted file" })
             .collapsible(false)
             .resizable(false)
             .min_width(400.0)
             .max_width(540.0)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.label(RichText::new(&name).strong());
-                ui.add(egui::Label::new(RichText::new(path.to_string_lossy()).monospace().color(TEXT_DIM)).wrap());
+                if many {
+                    ui.label(RichText::new(format!("{} files", format_count(ids.len() as u64))).strong());
+                } else {
+                    ui.label(RichText::new(&name).strong());
+                    ui.add(egui::Label::new(RichText::new(path.to_string_lossy()).monospace().color(TEXT_DIM)).wrap());
+                }
                 ui.add_space(4.0);
-                ui.label(format!("{} • deleted for good (not in the Recycle Bin)", format_bytes(node.logical_size)));
-                if partial {
+                ui.label(format!("{} • deleted for good (not in the Recycle Bin)", format_bytes(total)));
+                if partial > 0 {
                     ui.colored_label(
                         Color32::from_rgb(230, 180, 90),
-                        "⚠ Some of this file's space has been reused. The recovered copy may be damaged.",
+                        if many {
+                            format!("⚠ {} of these have had some space reused and may be damaged.", partial)
+                        } else {
+                            "⚠ Some of this file's space has been reused. The recovered copy may be damaged.".to_string()
+                        },
                     );
                 }
                 ui.add_space(6.0);
@@ -1258,69 +1467,106 @@ impl OmniTreeApp {
             Choice::None => {}
             Choice::Cancel => self.recover_dialog = None,
             Choice::Pick => {
-                if let Some(dest) = rfd::FileDialog::new().set_title("Save recovered file to").pick_folder() {
+                if let Some(dest) = rfd::FileDialog::new().set_title("Save recovered files to").pick_folder() {
                     if drive.is_some() && drive_letter_of(&dest) == drive {
                         if let Some(d) = &mut self.recover_dialog {
                             d.same_drive_dest = Some(dest);
                         }
                     } else {
                         self.recover_dialog = None;
-                        self.start_recover(ctx, id, dest);
+                        self.start_recover(ctx, ids, dest);
                     }
                 }
             }
             Choice::Confirm(dest) => {
                 self.recover_dialog = None;
-                self.start_recover(ctx, id, dest);
+                self.start_recover(ctx, ids, dest);
             }
         }
     }
 
-    fn start_recover(&mut self, ctx: &egui::Context, id: NodeId, dest: PathBuf) {
+    fn start_recover(&mut self, ctx: &egui::Context, ids: Vec<NodeId>, dest: PathBuf) {
         let Some(arena) = &self.arena else { return };
-        let name = arena.node_name(id).to_string();
-        let record = arena.mft_records.get(&id).copied();
+        let jobs: Vec<(String, u64)> = ids
+            .iter()
+            .filter_map(|id| Some((arena.node_name(*id).to_string(), *arena.mft_records.get(id)?)))
+            .collect();
         let drive = drive_letter_of(&arena.root_path);
-        let (Some(record), Some(drive)) = (record, drive) else {
+        let (false, Some(drive)) = (jobs.is_empty(), drive) else {
             self.status_msg = "Recovery needs a scan of a whole NTFS drive.".into();
             return;
         };
         let (tx, rx) = unbounded();
         self.recover_rx = Some(rx);
-        self.status_msg = format!("Recovering {}...", name);
+        self.status_msg = if jobs.len() == 1 {
+            format!("Recovering {}...", jobs[0].0)
+        } else {
+            format!("Recovering {} files...", jobs.len())
+        };
         let ctx = ctx.clone();
         thread::spawn(move || {
-            let _ = tx.send(recover_file(drive, record, &name, &dest));
+            let results: RecoverResult = jobs
+                .into_iter()
+                .map(|(name, record)| {
+                    let r = recover_file(drive, record, &name, &dest);
+                    (name, r)
+                })
+                .collect();
+            let _ = tx.send(results);
             ctx.request_repaint();
         });
     }
 
-    fn finish_trash(&mut self, id: NodeId, path: PathBuf, result: Result<(), String>) {
+    fn finish_trash(&mut self, results: TrashResult) {
         let Some(arena) = &mut self.arena else { return };
-        match result {
-            Ok(()) => {
-                let freed = arena.nodes[id as usize].allocated_size;
-                let parent = arena.nodes[id as usize].parent;
-                arena.mark_deleted_and_subtract(id);
-                self.status_msg = format!("Moved to Trash: {} ({})", path.display(), format_bytes(freed));
-                if self.selected_node == Some(id) {
-                    self.selected_node = (parent != INVALID_NODE).then_some(parent);
+        let (mut ok, mut freed, mut failed) = (0usize, 0u64, 0usize);
+        let mut last_ok = None;
+        let mut first_err: Option<(PathBuf, String)> = None;
+        for (id, path, result) in results {
+            match result {
+                Ok(()) => {
+                    freed += arena.nodes[id as usize].allocated_size;
+                    arena.mark_deleted_and_subtract(id);
+                    ok += 1;
+                    last_ok = Some(path);
                 }
-                if arena.nodes[self.treemap_root as usize].is_deleted() {
-                    self.treemap_root = 0;
+                Err(e) => {
+                    failed += 1;
+                    first_err.get_or_insert((path, e));
                 }
-                if let Some(sel) = self.selected_node {
-                    if arena.nodes[sel as usize].is_deleted() {
-                        self.selected_node = Some(0);
-                    }
-                }
-                self.invalidate_treemap();
-                self.rebuild_visible_rows();
-            }
-            Err(e) => {
-                self.status_msg = format!("Couldn't move {} to Trash: {}", path.display(), e);
             }
         }
+        if arena.nodes[self.treemap_root as usize].is_deleted() {
+            self.treemap_root = 0;
+        }
+        // If the highlighted row was trashed, move to the nearest folder that still exists.
+        if let Some(mut s) = self.selected_node {
+            while arena.nodes[s as usize].is_deleted() {
+                let p = arena.nodes[s as usize].parent;
+                s = if p == INVALID_NODE { 0 } else { p };
+            }
+            self.selected_node = Some(s);
+        }
+        self.selection.clear();
+        self.status_msg = match (ok, failed, first_err, last_ok) {
+            (1, 0, _, Some(path)) => format!("Moved to Trash: {} ({})", path.display(), format_bytes(freed)),
+            (0, _, Some((path, e)), _) if failed == 1 => {
+                format!("Couldn't move {} to Trash: {}", path.display(), e)
+            }
+            (0, f, Some((_, e)), _) => format!("Couldn't move {} items to Trash: {}", f, e),
+            (n, 0, _, _) => format!("Moved {} items to Trash ({})", n, format_bytes(freed)),
+            (n, f, Some((path, e)), _) => format!(
+                "Moved {} items to Trash ({}). {} couldn't be moved, for example {}: {}",
+                n,
+                format_bytes(freed),
+                f,
+                path.display(),
+                e
+            ),
+            _ => String::new(),
+        };
+        self.invalidate_treemap();
+        self.rebuild_visible_rows();
     }
 }
 
@@ -1990,6 +2236,26 @@ impl OmniTreeApp {
             if let Some(c) = cols.files {
                 header(Some(SortKey::Files), "Files", c, true, "Number of files inside");
             }
+
+            // Select-all checkbox: ticked when every listed row is selected, dashed when some are.
+            let listed = self.visible_rows.iter().filter(|r| r.node_id != 0).count();
+            let state = match self.selection.len() {
+                0 => 0u8,
+                n if n >= listed && listed > 0 => 1,
+                _ => 2,
+            };
+            let r = Rect::from_center_size(
+                Pos2::new(cols.name.0 - CHECK_W / 2.0 - 2.0, header_rect.center().y),
+                Vec2::splat(18.0),
+            );
+            paint_checkbox(painter, r, state, true);
+            if ui
+                .interact(r, ui.id().with("select_all"), Sense::click())
+                .on_hover_text(if state == 1 { "Clear selection (Esc)" } else { "Select all listed (Ctrl/⌘+A)" })
+                .clicked()
+            {
+                actions.push(if state == 1 { Action::ClearSelection } else { Action::SelectAll });
+            }
         }
 
         if self.visible_rows.is_empty() {
@@ -2046,7 +2312,8 @@ impl OmniTreeApp {
                 let vrow = &self.visible_rows[row_idx];
                 let id = vrow.node_id;
                 let node = arena.nodes[id as usize];
-                let is_selected = self.selected_node == Some(id);
+                let is_selected = self.is_selected(id);
+                let ticked = !self.selection.is_empty() && self.selection.contains(&id);
                 let (row_rect, resp) =
                     ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), Sense::click());
                 let painter = ui.painter_at(row_rect);
@@ -2057,6 +2324,17 @@ impl OmniTreeApp {
                     painter.rect_filled(row_rect, 3.0, HOVER_BG);
                 }
                 let cy = row_rect.center().y;
+
+                // --- Checkbox (not for the scan root) ---
+                let mut check_clicked = false;
+                if id != 0 {
+                    let r = Rect::from_center_size(Pos2::new(cols.name.0 - CHECK_W / 2.0 - 2.0, cy), Vec2::splat(18.0));
+                    paint_checkbox(&painter, r, ticked as u8, resp.hovered() || is_selected);
+                    check_clicked = ui
+                        .interact(r, ui.id().with(("chk", id)), Sense::click())
+                        .on_hover_text("Tick to select several (Ctrl/⌘+click, Shift+click for a range)")
+                        .clicked();
+                }
 
                 // --- Name cell ---
                 let name_clip = Rect::from_x_y_ranges(cols.name.0..=cols.name.1, row_rect.y_range());
@@ -2141,10 +2419,15 @@ impl OmniTreeApp {
                 let chevron_clicked = chevron_rect
                     .map(|r| ui.interact(r, ui.id().with(("chev", id)), Sense::click()).clicked())
                     .unwrap_or(false);
-                if chevron_clicked {
+                let mods = ui.input(|i| i.modifiers);
+                if check_clicked {
+                    actions.push(Action::ToggleSelect(id));
+                } else if chevron_clicked {
                     actions.push(Action::Toggle(id));
-                    actions.push(Action::Select(id));
-                } else if resp.double_clicked() {
+                    if self.selection.is_empty() {
+                        actions.push(Action::Select(id));
+                    }
+                } else if resp.double_clicked() && !mods.command && !mods.shift {
                     if undeleted {
                         actions.push(Action::Select(id));
                         actions.push(Action::Recover(id));
@@ -2155,7 +2438,13 @@ impl OmniTreeApp {
                         actions.push(Action::Zoom(id));
                     }
                 } else if resp.clicked() {
-                    actions.push(Action::Select(id));
+                    if mods.command {
+                        actions.push(Action::ToggleSelect(id));
+                    } else if mods.shift {
+                        actions.push(Action::RangeSelect(id));
+                    } else {
+                        actions.push(Action::Select(id));
+                    }
                 }
 
                 let protected = self.is_protected(id);
@@ -2181,6 +2470,38 @@ impl OmniTreeApp {
                 });
                 resp.context_menu(|ui| {
                     let path = arena.full_path(id);
+                    if self.selection.len() > 1 && self.selection.contains(&id) {
+                        let n = self.selection.len();
+                        ui.label(RichText::new(format!("{} items selected", format_count(n as u64))).strong());
+                        ui.separator();
+                        let trashable = self.trash_targets().len();
+                        let trash_btn = ui.add_enabled(
+                            trashable > 0 && self.trash_rx.is_none(),
+                            egui::Button::new(RichText::new(format!("Move {} to Trash", format_count(trashable as u64))).color(Color32::LIGHT_RED)),
+                        );
+                        if trash_btn.clicked() {
+                            actions.push(Action::TrashSelected);
+                            ui.close();
+                        }
+                        let recoverable = self.recover_targets().len();
+                        if recoverable > 0
+                            && ui
+                                .add_enabled(self.recover_rx.is_none(), egui::Button::new(format!("Recover {} files...", format_count(recoverable as u64))))
+                                .clicked()
+                        {
+                            actions.push(Action::RecoverSelected);
+                            ui.close();
+                        }
+                        if ui.button("Copy paths").clicked() {
+                            ui.ctx().copy_text(self.selected_paths_text());
+                            ui.close();
+                        }
+                        if ui.button("Clear selection").clicked() {
+                            actions.push(Action::ClearSelection);
+                            ui.close();
+                        }
+                        return;
+                    }
                     if undeleted {
                         if ui.add_enabled(self.recover_rx.is_none(), egui::Button::new("Recover to...")).clicked() {
                             actions.push(Action::Select(id));
@@ -2253,6 +2574,60 @@ impl OmniTreeApp {
         let Some(arena) = &self.arena else { return };
         let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), SELECTION_BAR_H), Sense::hover());
         ui.painter().line_segment([rect.left_top(), rect.right_top()], Stroke::new(1.0, Color32::from_gray(55)));
+        if self.selection.len() > 1 {
+            let n = self.selection.len();
+            let top = self.top_level(self.effective_selection());
+            let bytes: u64 = top
+                .iter()
+                .map(|&i| {
+                    let node = &arena.nodes[i as usize];
+                    if self.use_allocated_size { node.allocated_size } else { node.logical_size }
+                })
+                .sum();
+            let trashable = self.trash_targets().len();
+            let recoverable = self.recover_targets().len();
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(rect.shrink2(Vec2::new(4.0, 3.0)))
+                    .layout(egui::Layout::right_to_left(egui::Align::Center)),
+            );
+            let ui = &mut child;
+            if ui.small_button("Clear").on_hover_text("Unselect everything (Esc)").clicked() {
+                actions.push(Action::ClearSelection);
+            }
+            if ui.small_button("Copy paths").clicked() {
+                ui.ctx().copy_text(self.selected_paths_text());
+            }
+            if recoverable > 0 {
+                let b = ui.add_enabled(
+                    self.recover_rx.is_none(),
+                    egui::Button::new(
+                        RichText::new(format!("Recover {}...", format_count(recoverable as u64)))
+                            .color(Color32::from_rgb(120, 220, 140)),
+                    )
+                    .small(),
+                );
+                if b.on_hover_text("Copy the selected permanently deleted files out of the drive").clicked() {
+                    actions.push(Action::RecoverSelected);
+                }
+            }
+            let b = ui.add_enabled(
+                trashable > 0 && self.trash_rx.is_none(),
+                egui::Button::new(
+                    RichText::new(format!("Move {} to Trash", format_count(trashable as u64))).color(Color32::LIGHT_RED),
+                )
+                .small(),
+            );
+            if b.on_hover_text("Move the selected items to the Recycle Bin / Trash (Delete)").clicked() {
+                actions.push(Action::TrashSelected);
+            }
+            ui.label(
+                RichText::new(format!("{} selected • {}", format_count(n as u64), format_bytes(bytes)))
+                    .font(FontId::monospace(12.5))
+                    .color(TEXT_NUM),
+            );
+            return;
+        }
         let Some(id) = self.selected_node.filter(|&s| !arena.nodes[s as usize].is_deleted()) else {
             return;
         };
@@ -2587,6 +2962,37 @@ enum Dir {
     Right,
 }
 
+/// `state`: 0 empty, 1 ticked, 2 some (dash). `visible` draws the empty box faintly when false.
+fn paint_checkbox(painter: &Painter, r: Rect, state: u8, visible: bool) {
+    let box_rect = r.shrink(3.0);
+    let outline = if state != 0 {
+        ACCENT
+    } else if visible {
+        Color32::from_gray(130)
+    } else {
+        Color32::from_gray(70)
+    };
+    if state != 0 {
+        painter.rect_filled(box_rect, 2.0, Color32::from_rgb(40, 90, 150));
+    }
+    painter.rect_stroke(box_rect, 2.0, Stroke::new(1.2, outline), StrokeKind::Inside);
+    let c = box_rect.center();
+    match state {
+        1 => {
+            let s = Stroke::new(1.8, Color32::WHITE);
+            painter.line_segment([Pos2::new(c.x - 3.5, c.y), Pos2::new(c.x - 1.0, c.y + 3.0)], s);
+            painter.line_segment([Pos2::new(c.x - 1.0, c.y + 3.0), Pos2::new(c.x + 3.5, c.y - 3.0)], s);
+        }
+        2 => {
+            painter.line_segment(
+                [Pos2::new(c.x - 3.0, c.y), Pos2::new(c.x + 3.0, c.y)],
+                Stroke::new(1.8, Color32::WHITE),
+            );
+        }
+        _ => {}
+    }
+}
+
 fn paint_triangle(painter: &Painter, c: Pos2, r: f32, dir: Dir, color: Color32) {
     let pts = match dir {
         Dir::Right => vec![Pos2::new(c.x - r * 0.6, c.y - r), Pos2::new(c.x + r * 0.8, c.y), Pos2::new(c.x - r * 0.6, c.y + r)],
@@ -2723,6 +3129,50 @@ fn drive_letter_of(path: &std::path::Path) -> Option<char> {
     (b.len() >= 2 && b[1] == b':' && b[0].is_ascii_alphabetic()).then(|| (b[0] as char).to_ascii_uppercase())
 }
 
+/// One status line for a finished recovery of one or more files.
+fn recover_summary(results: &RecoverResult) -> String {
+    if let [(name, one)] = results.as_slice() {
+        return match one {
+            Ok((path, bytes, 0)) => {
+                format!("Recovered {} ({}) to {}", file_label(path), format_bytes(*bytes), path.display())
+            }
+            Ok((path, bytes, lost)) => format!(
+                "Recovered {} to {}, but {} of its {} had been overwritten and was replaced with zeros. Expect damage.",
+                file_label(path),
+                path.display(),
+                format_bytes(*lost),
+                format_bytes(*bytes)
+            ),
+            Err(e) => format!("Couldn't recover {}: {}", name, e),
+        };
+    }
+    let (mut ok, mut damaged, mut failed, mut bytes) = (0usize, 0usize, 0usize, 0u64);
+    let mut folder = None;
+    for (_, r) in results {
+        match r {
+            Ok((path, b, lost)) => {
+                ok += 1;
+                bytes += b;
+                damaged += (*lost > 0) as usize;
+                folder = folder.or_else(|| path.parent().map(|p| p.to_path_buf()));
+            }
+            Err(_) => failed += 1,
+        }
+    }
+    let mut msg = format!("Recovered {} of {} files ({})", ok, results.len(), format_bytes(bytes));
+    if let Some(f) = folder {
+        msg.push_str(&format!(" to {}", f.display()));
+    }
+    if damaged > 0 {
+        msg.push_str(&format!(". {} had overwritten parts and may be damaged", damaged));
+    }
+    if failed > 0 {
+        msg.push_str(&format!(". {} couldn't be recovered (their space was reused)", failed));
+    }
+    msg.push('.');
+    msg
+}
+
 fn file_label(path: &std::path::Path) -> String {
     path.file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -2730,13 +3180,13 @@ fn file_label(path: &std::path::Path) -> String {
 }
 
 #[cfg(windows)]
-fn recover_file(drive: char, record: u64, name: &str, dest: &std::path::Path) -> RecoverResult {
+fn recover_file(drive: char, record: u64, name: &str, dest: &std::path::Path) -> RecoverOne {
     crate::scanner::windows::recover_deleted_file(drive, record, name, dest)
         .map(|r| (r.path, r.bytes, r.lost_bytes))
 }
 
 #[cfg(not(windows))]
-fn recover_file(_drive: char, _record: u64, _name: &str, _dest: &std::path::Path) -> RecoverResult {
+fn recover_file(_drive: char, _record: u64, _name: &str, _dest: &std::path::Path) -> RecoverOne {
     Err("Recovering deleted files is only available on Windows (NTFS).".into())
 }
 
@@ -2796,6 +3246,17 @@ fn reveal_in_os(path: &std::path::Path) {
 mod tests {
     use super::*;
     use crate::arena::FLAG_DIR;
+
+    #[test]
+    fn recover_summary_reports_one_or_many() {
+        let ok = |n: &str, lost: u64| (n.to_string(), Ok((PathBuf::from("E:\\out").join(n), 2048u64, lost)));
+        let single = recover_summary(&vec![ok("a.txt", 0)]);
+        assert!(single.starts_with("Recovered a.txt (2.00 KB) to "), "{single}");
+        let many = recover_summary(&vec![ok("a", 0), ok("b", 512), ("c".to_string(), Err("gone".into()))]);
+        assert!(many.contains("Recovered 2 of 3 files"), "{many}");
+        assert!(many.contains("1 had overwritten parts"), "{many}");
+        assert!(many.contains("1 couldn't be recovered"), "{many}");
+    }
 
     #[test]
     fn csv_field_quotes_and_escapes() {

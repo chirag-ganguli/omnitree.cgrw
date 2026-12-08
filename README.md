@@ -93,6 +93,7 @@ Switch between **Folders**, **Largest files**, **Cleanup** and **System space** 
 | Find an item in the tree | Click it in the treemap, or double-click it in search results, Largest files or Cleanup |
 | Open, reveal, copy path, move to Trash | Right-click an item, or use the buttons under the table |
 | Move the selection to the Trash | <kbd>Delete</kbd> (asks for confirmation) |
+| Select several rows | Tick the checkboxes, <kbd>Ctrl</kbd>/<kbd>⌘</kbd>+click, or <kbd>Shift</kbd>+click for a range. <kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>A</kbd> selects everything listed, <kbd>Esc</kbd> clears. Then move all to the Trash, recover all, copy their paths or export them to CSV |
 | Switch views | <kbd>Ctrl</kbd>+<kbd>1</kbd> Folders, <kbd>Ctrl</kbd>+<kbd>2</kbd> Largest files, <kbd>Ctrl</kbd>+<kbd>3</kbd> Cleanup, <kbd>Ctrl</kbd>+<kbd>4</kbd> System space (<kbd>⌘</kbd> on macOS) |
 | Search | <kbd>Ctrl</kbd>+<kbd>F</kbd> (<kbd>⌘</kbd>+<kbd>F</kbd> on macOS); <kbd>Esc</kbd> clears it |
 | Rescan | <kbd>F5</kbd> or **Rescan** |
