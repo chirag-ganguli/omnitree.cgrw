@@ -1,6 +1,7 @@
 use crate::arena::{DriveArena, ExtStat, NodeId, INVALID_NODE};
 use crate::insights::{self, Category, Insights};
 use crate::scanner::{scan_path, ScanProgress};
+use crate::shred;
 use crate::treemap::{build_treemap, LayoutRect, TreemapTile};
 use crate::updater::{self, CheckOutcome, DownloadProgress, UpdateInfo};
 use crate::volumes::{list_volumes, watch_volumes, VolumeInfo};
@@ -39,6 +40,8 @@ const ROW_H: f32 = 22.0;
 const HEADER_H: f32 = 24.0;
 const SELECTION_BAR_H: f32 = 30.0;
 const INDENT: f32 = 16.0;
+/// Colour of the Shred actions, so they never look like the red Trash actions.
+const SHRED_COLOR: Color32 = Color32::from_rgb(214, 120, 230);
 /// Width of the checkbox column at the left of the table.
 const CHECK_W: f32 = 22.0;
 
@@ -74,6 +77,21 @@ type RecoverOne = Result<(PathBuf, u64, u64), String>;
 /// One entry per file, with the file's name.
 type RecoverResult = Vec<(String, RecoverOne)>;
 
+enum ShredOutcome {
+    Files(shred::FilesReport),
+    Wipe(shred::WipeReport),
+}
+
+/// A shred or free-space wipe running on a worker thread.
+struct ShredJob {
+    rx: Receiver<ShredOutcome>,
+    progress: Arc<shred::Progress>,
+    title: String,
+    method: shred::Method,
+    /// The tree nodes being shredded (empty for a free-space wipe).
+    items: Vec<(NodeId, PathBuf)>,
+}
+
 /// The *Recover* dialog for one or more permanently deleted files.
 struct RecoverDialog {
     ids: Vec<NodeId>,
@@ -88,6 +106,8 @@ enum View {
     Cleanup,
     /// Space the operating system keeps for itself, with one-click cleanups.
     System,
+    /// Shredding files and wiping free space. Separate from the Trash.
+    Shred,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -134,6 +154,11 @@ enum Action {
     ClearSelection,
     TrashSelected,
     RecoverSelected,
+    /// Opens the shred confirmation for the selected rows.
+    ShredSelected,
+    SetShredMethod(shred::Method),
+    /// Opens the free-space wipe confirmation.
+    WipeFreeSpace,
     SystemTask(usize),
     Sort(SortKey),
     SetView(View),
@@ -248,6 +273,10 @@ pub struct OmniTreeApp {
     selection: FxHashSet<NodeId>,
     recover_dialog: Option<RecoverDialog>,
     recover_rx: Option<Receiver<RecoverResult>>,
+    pending_shred: Option<Vec<NodeId>>,
+    pending_wipe: bool,
+    shred_method: shred::Method,
+    shred_job: Option<ShredJob>,
     pending_system: Option<usize>,
     system_rx: Option<Receiver<(String, Result<(), String>)>>,
     system_busy: Option<String>,
@@ -304,6 +333,10 @@ impl OmniTreeApp {
             selection: FxHashSet::default(),
             recover_dialog: None,
             recover_rx: None,
+            pending_shred: None,
+            pending_wipe: false,
+            shred_method: shred::Method::Quick,
+            shred_job: None,
             pending_system: None,
             system_rx: None,
             system_busy: None,
@@ -402,6 +435,24 @@ impl OmniTreeApp {
                 Err(crossbeam_channel::TryRecvError::Disconnected) => {
                     self.trash_rx = None;
                     self.status_msg = "Move to Trash failed unexpectedly".into();
+                }
+            }
+        }
+
+        // Shred or free-space wipe finished?
+        if let Some(job) = &self.shred_job {
+            match job.rx.try_recv() {
+                Ok(outcome) => {
+                    if let Some(job) = self.shred_job.take() {
+                        self.finish_shred(job, outcome);
+                    }
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                }
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    self.shred_job = None;
+                    self.status_msg = "The shredding stopped unexpectedly.".into();
                 }
             }
         }
@@ -603,6 +654,10 @@ impl OmniTreeApp {
     // ------------------------------------------------------------------------------
 
     fn start_scan(&mut self, path: PathBuf) {
+        if self.shred_job.is_some() {
+            self.status_msg = "Wait for the shredding to finish first.".into();
+            return;
+        }
         if let Some(prev) = &self.scan_progress {
             prev.cancel_flag.store(true, Ordering::Relaxed);
         }
@@ -671,6 +726,8 @@ impl OmniTreeApp {
                 self.selection.clear();
                 self.recover_dialog = None;
                 self.pending_system = None;
+                self.pending_shred = None;
+                self.pending_wipe = false;
                 self.cleanup_category = None;
                 // Node ids from the previous arena are meaningless now.
                 self.refresh_search();
@@ -730,7 +787,7 @@ impl OmniTreeApp {
         }
         match self.view {
             View::Tree => None,
-            View::System => Some(Vec::new()),
+            View::System | View::Shred => Some(Vec::new()),
             View::Largest => Some(self.insights.largest_files.clone()),
             View::Cleanup => Some(
                 self.cleanup_category
@@ -902,8 +959,24 @@ impl OmniTreeApp {
                 Action::ClearSelection => self.selection.clear(),
                 Action::TrashSelected => {
                     let targets = self.trash_targets();
-                    if !targets.is_empty() && self.trash_rx.is_none() {
+                    if !targets.is_empty() && self.trash_rx.is_none() && self.shred_job.is_none() {
                         self.pending_delete = Some(targets);
+                    }
+                }
+                Action::ShredSelected => {
+                    if self.shred_job.is_none() {
+                        let targets = self.shred_targets();
+                        if targets.is_empty() {
+                            self.status_msg = "Nothing selected can be shredded (system folders and the Recycle Bin are left alone).".into();
+                        } else {
+                            self.pending_shred = Some(targets);
+                        }
+                    }
+                }
+                Action::SetShredMethod(m) => self.shred_method = m,
+                Action::WipeFreeSpace => {
+                    if self.shred_job.is_none() && self.scan_rx.is_none() {
+                        self.pending_wipe = true;
                     }
                 }
                 Action::RecoverSelected => {
@@ -929,7 +1002,7 @@ impl OmniTreeApp {
                     rebuild = false; // reveal_in_tree already rebuilt
                 }
                 Action::Trash(id) => {
-                    if id != 0 && self.trash_rx.is_none() && !self.is_undeleted(id) {
+                    if id != 0 && self.trash_rx.is_none() && self.shred_job.is_none() && !self.is_undeleted(id) {
                         self.pending_delete = Some(vec![id]);
                     }
                 }
@@ -1001,6 +1074,9 @@ impl OmniTreeApp {
         if self.pending_delete.is_some()
             || self.recover_dialog.is_some()
             || self.pending_system.is_some()
+            || self.pending_shred.is_some()
+            || self.pending_wipe
+            || self.shred_job.is_some()
             || self.show_update_window
         {
             return; // Dialogs own the keyboard
@@ -1015,7 +1091,7 @@ impl OmniTreeApp {
             ctx.memory_mut(|m| m.request_focus(egui::Id::new(SEARCH_BOX_ID)));
         }
         if self.arena.is_some() {
-            for (key, view) in [(Key::Num1, View::Tree), (Key::Num2, View::Largest), (Key::Num3, View::Cleanup), (Key::Num4, View::System)] {
+            for (key, view) in [(Key::Num1, View::Tree), (Key::Num2, View::Largest), (Key::Num3, View::Cleanup), (Key::Num4, View::System), (Key::Num5, View::Shred)] {
                 if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, key)) {
                     self.apply(vec![Action::SetView(view)]);
                     return;
@@ -1125,6 +1201,7 @@ impl OmniTreeApp {
             (false, View::Largest) => "omnitree_largest_files.csv",
             (false, View::Cleanup) => "omnitree_cleanup.csv",
             (false, View::System) => "omnitree_system.csv",
+            (false, View::Shred) => "omnitree_shred.csv",
         };
         let Some(save_path) = rfd::FileDialog::new()
             .set_file_name(default_name)
@@ -1609,6 +1686,9 @@ impl eframe::App for OmniTreeApp {
         self.show_delete_confirmation(&ctx);
         self.show_recover_dialog(&ctx);
         self.show_system_confirmation(&ctx);
+        self.show_shred_dialog(&ctx);
+        self.show_wipe_dialog(&ctx);
+        self.show_shred_progress(&ctx);
         self.render_update_window(&ctx);
 
         egui::CentralPanel::default().show(ui, |ui| {
@@ -1741,6 +1821,11 @@ impl OmniTreeApp {
                             "System space".to_string()
                         },
                         "Space Windows or macOS keeps for itself, with one-click cleanup (Ctrl+4)".to_string(),
+                    ),
+                    (
+                        View::Shred,
+                        "Shred".to_string(),
+                        "Destroy files so they can't be recovered, and wipe free space (Ctrl+5)".to_string(),
                     ),
                 ] {
                     if ui
@@ -1958,6 +2043,11 @@ impl OmniTreeApp {
             self.apply(actions);
             return;
         }
+        if self.view == View::Shred && !self.searching() {
+            self.render_shred_panel(ui, &mut actions);
+            self.apply(actions);
+            return;
+        }
         self.render_view_banner(ui, &mut actions);
         self.render_table(ui, &mut actions);
         self.render_selection_bar(ui, &mut actions);
@@ -2024,6 +2114,372 @@ impl OmniTreeApp {
                 });
             }
         });
+    }
+
+    // ------------------------------------------------------------------------------
+    // Shred (separate from the Trash)
+    // ------------------------------------------------------------------------------
+
+    /// What a "Shred" would act on: selected, still present, not protected, not a system folder.
+    fn shred_targets(&self) -> Vec<NodeId> {
+        let Some(arena) = &self.arena else { return Vec::new() };
+        let ids = self
+            .effective_selection()
+            .into_iter()
+            .filter(|&id| {
+                id != 0
+                    && !arena.nodes[id as usize].is_deleted()
+                    && !self.is_undeleted(id)
+                    && !self.is_protected(id)
+                    && !shred::is_blocked_here(&arena.full_path(id))
+            })
+            .collect();
+        self.top_level(ids)
+    }
+
+    /// The "Shred" tab: choose how to overwrite, wipe free space, and read the limits.
+    fn render_shred_panel(&self, ui: &mut egui::Ui, actions: &mut Vec<Action>) {
+        let Some(arena) = &self.arena else { return };
+        let busy = self.shred_job.is_some() || self.scan_rx.is_some();
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.add_space(6.0);
+            ui.group(|ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("Shred files and folders").strong().size(15.0));
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("Select items in Folders, Largest files or Cleanup, then click Shred... under the list (or right-click). Shredded items are overwritten and removed for good. They do not go to the Recycle Bin or Trash.")
+                            .color(TEXT_DIM),
+                    )
+                    .wrap(),
+                );
+            });
+            ui.add_space(4.0);
+            ui.group(|ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new("How to overwrite").strong().size(15.0));
+                for m in shred::Method::ALL {
+                    let text = format!("{}  ·  {}  ({})", m.label(), m.detail(), m.pass_count_text());
+                    if ui.radio(self.shred_method == m, text).clicked() {
+                        actions.push(Action::SetShredMethod(m));
+                    }
+                }
+            });
+            ui.add_space(4.0);
+            ui.group(|ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Wipe free space").strong().size(15.0));
+                    ui.label(RichText::new(arena.root_path.display().to_string()).monospace().color(ACCENT));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add_enabled(!busy, egui::Button::new(RichText::new("Wipe free space...").color(SHRED_COLOR)))
+                            .clicked()
+                        {
+                            actions.push(Action::WipeFreeSpace);
+                        }
+                    });
+                });
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("Overwrites all the unused space on this drive, so files that were deleted earlier, including the ones under Cleanup > Permanently deleted, can no longer be recovered. It can take a long time on a large drive.")
+                            .color(TEXT_DIM),
+                    )
+                    .wrap(),
+                );
+            });
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(RichText::new(format!("⚠ {}", shred::DISCLAIMER)).color(Color32::from_rgb(230, 180, 90)))
+                    .wrap(),
+            );
+        });
+    }
+
+    /// Confirmation before shredding the selected items. The overwrite method is chosen here.
+    fn show_shred_dialog(&mut self, ctx: &egui::Context) {
+        let Some(ids) = self.pending_shred.clone() else { return };
+        let Some(arena) = &self.arena else {
+            self.pending_shred = None;
+            return;
+        };
+        if ids.is_empty() {
+            self.pending_shred = None;
+            return;
+        }
+        let paths: Vec<PathBuf> = ids.iter().map(|&i| arena.full_path(i)).collect();
+        let total: u64 = ids.iter().map(|&i| arena.nodes[i as usize].allocated_size).sum();
+        let files: u64 = ids.iter().map(|&i| arena.nodes[i as usize].file_count as u64).sum();
+        let any_dir = ids.iter().any(|&i| arena.nodes[i as usize].is_dir());
+        let many = ids.len() > 1;
+        let mut method = self.shred_method;
+        let (mut confirmed, mut cancelled) = (false, false);
+
+        egui::Window::new("Shred completely?")
+            .collapsible(false)
+            .resizable(false)
+            .min_width(420.0)
+            .max_width(560.0)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                if many {
+                    ui.label(RichText::new(format!("{} items", format_count(ids.len() as u64))).strong());
+                }
+                for p in paths.iter().take(5) {
+                    ui.add(egui::Label::new(RichText::new(p.to_string_lossy()).monospace().color(TEXT_DIM)).truncate());
+                }
+                if paths.len() > 5 {
+                    ui.label(RichText::new(format!("...and {} more", paths.len() - 5)).color(TEXT_DIM));
+                }
+                let mut detail = format!("{} on disk", format_bytes(total));
+                if any_dir {
+                    detail.push_str(&format!(" • {} files", format_count(files)));
+                }
+                ui.label(detail);
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("This destroys the data for good. It can't be undone and nothing goes to the Recycle Bin or Trash.")
+                            .strong()
+                            .color(Color32::LIGHT_RED),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(6.0);
+                ui.label(RichText::new("How to overwrite").strong());
+                for m in shred::Method::ALL {
+                    ui.radio_value(&mut method, m, format!("{}  ·  {}", m.label(), m.detail()));
+                }
+                ui.add_space(6.0);
+                ui.add(egui::Label::new(RichText::new(shred::DISCLAIMER).small().color(TEXT_DIM)).wrap());
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button(RichText::new("Shred permanently").color(Color32::LIGHT_RED)).clicked() {
+                        confirmed = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancelled = true;
+                    }
+                });
+            });
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            cancelled = true;
+        }
+        self.shred_method = method;
+        if confirmed {
+            self.pending_shred = None;
+            self.start_shred(ctx, ids);
+        } else if cancelled {
+            self.pending_shred = None;
+        }
+    }
+
+    /// Confirmation before wiping the free space of the scanned drive.
+    fn show_wipe_dialog(&mut self, ctx: &egui::Context) {
+        if !self.pending_wipe {
+            return;
+        }
+        let Some(arena) = &self.arena else {
+            self.pending_wipe = false;
+            return;
+        };
+        let drive = arena.root_path.display().to_string();
+        let mut method = self.shred_method;
+        let (mut confirmed, mut cancelled) = (false, false);
+        egui::Window::new("Wipe free space?")
+            .collapsible(false)
+            .resizable(false)
+            .min_width(420.0)
+            .max_width(560.0)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(RichText::new(drive).monospace().strong());
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        "All unused space on this drive will be overwritten, so files deleted earlier can no longer be recovered. Your files are not changed.",
+                    )
+                    .wrap(),
+                );
+                ui.add_space(4.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new("This can take hours on a large drive. The drive will be almost full while it runs, so close other programs first and keep OmniTree open. You can cancel at any time.")
+                            .color(Color32::from_rgb(230, 180, 90)),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(6.0);
+                ui.label(RichText::new("How to overwrite").strong());
+                for m in shred::Method::ALL {
+                    ui.radio_value(&mut method, m, format!("{}  ·  {}", m.label(), m.detail()));
+                }
+                ui.add_space(6.0);
+                ui.add(egui::Label::new(RichText::new(shred::DISCLAIMER).small().color(TEXT_DIM)).wrap());
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.button(RichText::new("Wipe free space").color(SHRED_COLOR)).clicked() {
+                        confirmed = true;
+                    }
+                    if ui.button("Cancel").clicked() {
+                        cancelled = true;
+                    }
+                });
+            });
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            cancelled = true;
+        }
+        self.shred_method = method;
+        if confirmed {
+            self.pending_wipe = false;
+            self.start_wipe(ctx);
+        } else if cancelled {
+            self.pending_wipe = false;
+        }
+    }
+
+    /// Progress window shown while a shred or wipe runs.
+    fn show_shred_progress(&mut self, ctx: &egui::Context) {
+        let Some(job) = &self.shred_job else { return };
+        let progress = job.progress.clone();
+        let (text, fraction) = (progress.text(), progress.fraction());
+        let mut cancel = false;
+        egui::Window::new(job.title.clone())
+            .collapsible(false)
+            .resizable(false)
+            .min_width(400.0)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(text);
+                ui.add_space(4.0);
+                let bar = match fraction {
+                    Some(f) => egui::ProgressBar::new(f).show_percentage(),
+                    None => egui::ProgressBar::new(0.0).animate(true),
+                };
+                ui.add(bar);
+                ui.add_space(4.0);
+                ui.small("Keep OmniTree open until this finishes.");
+                ui.add_space(6.0);
+                if progress.is_cancelled() {
+                    ui.label("Stopping...");
+                } else if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        if cancel {
+            progress.cancel();
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
+
+    fn start_shred(&mut self, ctx: &egui::Context, ids: Vec<NodeId>) {
+        let Some(arena) = &self.arena else { return };
+        let items: Vec<(NodeId, PathBuf)> = ids.iter().map(|&i| (i, arena.full_path(i))).collect();
+        let paths: Vec<PathBuf> = items.iter().map(|i| i.1.clone()).collect();
+        let method = self.shred_method;
+        let progress = shred::Progress::new();
+        let worker_progress = progress.clone();
+        let (tx, rx) = unbounded();
+        let title = if items.len() == 1 {
+            "Shredding 1 item".to_string()
+        } else {
+            format!("Shredding {} items", format_count(items.len() as u64))
+        };
+        self.status_msg = format!("{}...", title);
+        self.shred_job = Some(ShredJob { rx, progress, title, method, items });
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let report = shred::shred_paths(&paths, method, &worker_progress);
+            let _ = tx.send(ShredOutcome::Files(report));
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_wipe(&mut self, ctx: &egui::Context) {
+        let Some(arena) = &self.arena else { return };
+        let root = arena.root_path.clone();
+        let method = self.shred_method;
+        let progress = shred::Progress::new();
+        let worker_progress = progress.clone();
+        let (tx, rx) = unbounded();
+        let title = "Wiping free space".to_string();
+        self.status_msg = format!("{}...", title);
+        self.shred_job = Some(ShredJob { rx, progress, title, method, items: Vec::new() });
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let report = shred::wipe_free_space(&root, method, &worker_progress);
+            let _ = tx.send(ShredOutcome::Wipe(report));
+            ctx.request_repaint();
+        });
+    }
+
+    fn finish_shred(&mut self, job: ShredJob, outcome: ShredOutcome) {
+        let passes = job.method.pass_count_text();
+        match outcome {
+            ShredOutcome::Files(rep) => {
+                let Some(arena) = &mut self.arena else { return };
+                for (id, path) in &job.items {
+                    let gone = matches!(std::fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+                    if gone {
+                        arena.mark_deleted_and_subtract(*id);
+                    }
+                }
+                let mut msg = if rep.files == 0 {
+                    "Nothing was shredded.".to_string()
+                } else {
+                    format!(
+                        "Shredded {} file{} ({}) with {}.",
+                        format_count(rep.files),
+                        if rep.files == 1 { "" } else { "s" },
+                        format_bytes(rep.bytes),
+                        passes
+                    )
+                };
+                if rep.cancelled {
+                    msg.push_str(" Stopped early.");
+                }
+                if rep.failed > 0 {
+                    msg.push_str(&format!(" {} couldn't be shredded because they are in use or protected.", format_count(rep.failed)));
+                }
+                if rep.skipped > 0 {
+                    msg.push_str(&format!(" {} left alone (system folders, links or cloud files).", format_count(rep.skipped)));
+                }
+                self.status_msg = msg;
+                self.refresh_after_removal();
+            }
+            ShredOutcome::Wipe(rep) => {
+                self.status_msg = if let Some(e) = rep.error {
+                    format!("Free space wipe: {}", e)
+                } else if rep.cancelled {
+                    "Free space wipe stopped. Temporary files were removed.".to_string()
+                } else if rep.bytes == 0 {
+                    "There was little free space to wipe.".to_string()
+                } else {
+                    format!("Free space wiped: {} overwritten with {}.", format_bytes(rep.bytes), passes)
+                };
+                if let Some(a) = &self.arena {
+                    self.volume_space = crate::scanner::volume_space(&a.root_path);
+                }
+            }
+        }
+    }
+
+    /// After items disappear from the tree: fix up the selection, treemap and rows.
+    fn refresh_after_removal(&mut self) {
+        let Some(arena) = &self.arena else { return };
+        if arena.nodes[self.treemap_root as usize].is_deleted() {
+            self.treemap_root = 0;
+        }
+        if let Some(mut s) = self.selected_node {
+            while arena.nodes[s as usize].is_deleted() {
+                let p = arena.nodes[s as usize].parent;
+                s = if p == INVALID_NODE { 0 } else { p };
+            }
+            self.selected_node = Some(s);
+        }
+        self.selection.clear();
+        self.invalidate_treemap();
+        self.rebuild_visible_rows();
     }
 
     /// Modal confirmation before a system cleanup runs.
@@ -2129,7 +2585,7 @@ impl OmniTreeApp {
             return;
         }
         match self.view {
-            View::Tree | View::System => {}
+            View::Tree | View::System | View::Shred => {}
             View::Largest => {
                 ui.label(
                     RichText::new(format!(
@@ -2483,6 +2939,15 @@ impl OmniTreeApp {
                             actions.push(Action::TrashSelected);
                             ui.close();
                         }
+                        ui.separator();
+                        let shred_btn = ui.add_enabled(
+                            self.shred_job.is_none(),
+                            egui::Button::new(RichText::new("Shred selected completely...").color(SHRED_COLOR)),
+                        );
+                        if shred_btn.clicked() {
+                            actions.push(Action::ShredSelected);
+                            ui.close();
+                        }
                         let recoverable = self.recover_targets().len();
                         if recoverable > 0
                             && ui
@@ -2560,6 +3025,16 @@ impl OmniTreeApp {
                             actions.push(Action::Trash(id));
                             ui.close();
                         }
+                        ui.separator();
+                        let shred_btn = ui.add_enabled(
+                            !protected && self.shred_job.is_none(),
+                            egui::Button::new(RichText::new("Shred completely...").color(SHRED_COLOR)),
+                        );
+                        if shred_btn.clicked() {
+                            actions.push(Action::Select(id));
+                            actions.push(Action::ShredSelected);
+                            ui.close();
+                        }
                     }
                 });
             }
@@ -2621,6 +3096,14 @@ impl OmniTreeApp {
             if b.on_hover_text("Move the selected items to the Recycle Bin / Trash (Delete)").clicked() {
                 actions.push(Action::TrashSelected);
             }
+            ui.separator();
+            let b = ui.add_enabled(
+                self.trash_rx.is_none() && self.shred_job.is_none(),
+                egui::Button::new(RichText::new("Shred...").color(SHRED_COLOR)).small(),
+            );
+            if b.on_hover_text("Overwrite and destroy the selected items for good so they can't be recovered. Not the Trash.").clicked() {
+                actions.push(Action::ShredSelected);
+            }
             ui.label(
                 RichText::new(format!("{} selected • {}", format_count(n as u64), format_bytes(bytes)))
                     .font(FontId::monospace(12.5))
@@ -2656,6 +3139,14 @@ impl OmniTreeApp {
             );
             if b.on_hover_text("Move to the Recycle Bin / Trash (Delete)").clicked() {
                 actions.push(Action::Trash(id));
+            }
+            ui.separator();
+            let b = ui.add_enabled(
+                !protected && self.trash_rx.is_none() && self.shred_job.is_none(),
+                egui::Button::new(RichText::new("Shred...").color(SHRED_COLOR)).small(),
+            );
+            if b.on_hover_text("Overwrite and destroy this for good so it can't be recovered. Not the Trash.").clicked() {
+                actions.push(Action::ShredSelected);
             }
         }
         if ui.small_button("Copy path").clicked() {

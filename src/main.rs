@@ -4,6 +4,7 @@ mod app;
 mod arena;
 mod insights;
 mod scanner;
+mod shred;
 mod system_space;
 mod treemap;
 mod updater;

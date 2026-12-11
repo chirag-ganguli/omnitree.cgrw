@@ -65,7 +65,7 @@ impl Category {
             Category::LargeLogs => "Log files over 10 MB. Check nothing is still writing to them.",
             Category::Installers => "Setup files and disk images in Downloads that are often no longer needed after installing.",
             Category::RecycleBin => "Already deleted, but still using space. Empty it from Explorer or Finder.",
-            Category::Deleted => "Deleted for good, not in the Recycle Bin, but the data is still on the drive until something overwrites it. Select a file and choose Recover to copy it out. Save to a different drive when you can: writing to this one can destroy the very files you're trying to get back. Files marked ⚠ have had some of their space reused and may be damaged.",
+            Category::Deleted => "Deleted for good, not in the Recycle Bin, but the data is still on the drive until something overwrites it. Select a file and choose Recover to copy it out. Save to a different drive when you can: writing to this one can destroy the very files you're trying to get back. Files marked ⚠ have had some of their space reused and may be damaged. To destroy them for good instead, use Wipe free space in the Shred tab.",
             Category::OldWindows => "Left behind by Windows upgrades. Remove them with Disk Cleanup or Storage Sense, not by hand.",
             Category::SystemFiles => "Managed by the operating system. Shown so you know where the space goes; don't delete them.",
         }

@@ -31,6 +31,7 @@ OmniTree shows what is using space on a drive, as a sortable folder tree and an 
 - **Cleanup suggestions.** After each scan, OmniTree groups data that's usually safe to remove: package and build caches (`node_modules`, `npm-cache`, Rust `target`, Python and Gradle caches), browser and app caches, temp folders, crash dumps, large logs and installers left in Downloads. Each category shows its total and says whether to delete it here or through Windows / macOS (Recycle Bin, old Windows installations, page and swap files).
 - **Permanently deleted files (Windows, NTFS, administrator).** The Cleanup tab has a *Permanently deleted (recoverable)* category for files that were deleted for good (not in the Recycle Bin) but whose data is still on the drive. OmniTree reads freed `$MFT` records and checks the volume's cluster bitmap, so it lists only files with at least some clusters still unused. Files with some clusters reused are marked ⚠ and may recover damaged. Select a file and click **Recover…** to copy it to a folder you pick. Pick a different drive: saving to the same one can overwrite other deleted files. Compressed and encrypted files are not listed. These files never count towards folder sizes, the treemap or search.
 - **System space, one click.** The *System space* tab lists space the operating system keeps for itself, with a button that cleans each item up after a plain-language confirmation. Nothing opens a console window. Windows: Recycle Bin, restore points, Windows Update downloads, shared update files, old update leftovers, the previous Windows version, the hibernation file and Docker. macOS: Trash, temporary Time Machine backups (asks for your password), old iOS simulators, Docker, and Xcode archives, Mail attachment copies, Messages photos and files, iPhone and iPad backups and Xcode device files (these go to the Trash). Docker cleanup never touches volumes. Sizes come from the scan, so scan a whole drive to see them. *Other system data* shows used space that can't be attributed to files. After a cleanup OmniTree reports how much space was freed and rescans.
+- **Shred and wipe (separate from the Trash).** Select files or folders in any tab and click **Shred...** (or right-click). After one confirmation, where you also pick how to overwrite (1, 3 or 7 passes), the data is overwritten, renamed and removed. It never goes to the Recycle Bin. The **Shred** tab also has **Wipe free space**, which overwrites all unused space so earlier deletions can't be recovered, including the *Permanently deleted* list. System folders, your home folder, drive roots, links and cloud placeholders are never shredded. Overwriting can't reach copies kept by SSDs, snapshots, backups or cloud services, so for those erase the whole drive or use full-disk encryption.
 - **Largest files.** One list of the 1,000 biggest files anywhere in the scan, whatever folder they're in.
 - **True on-disk size.** Switch between *allocated* size (clusters actually used, so compressed, sparse and cloud-only files show their real cost) and *logical* size. Hardlinked files are counted once.
 - **Any attached drive.** Internal disks, USB hard drives and SSDs, SD cards and network shares are listed with their name, type, file system and capacity. Drives plugged in while OmniTree is open appear automatically.
@@ -81,7 +82,7 @@ OmniTree builds and runs on Linux using the portable scanner, but it isn't packa
 
 Pick a drive from the drop-down (or click **Scan folder…** for a single folder) and click **Scan**. You can also pass a folder on the command line, for example `omnitree D:\Projects`, to scan it at startup.
 
-Switch between **Folders**, **Largest files**, **Cleanup** and **System space** with the tabs under the toolbar.
+Switch between **Folders**, **Largest files**, **Cleanup**, **System space** and **Shred** with the tabs under the toolbar.
 
 | Action | How |
 | --- | --- |
@@ -94,7 +95,7 @@ Switch between **Folders**, **Largest files**, **Cleanup** and **System space** 
 | Open, reveal, copy path, move to Trash | Right-click an item, or use the buttons under the table |
 | Move the selection to the Trash | <kbd>Delete</kbd> (asks for confirmation) |
 | Select several rows | Tick the checkboxes, <kbd>Ctrl</kbd>/<kbd>⌘</kbd>+click, or <kbd>Shift</kbd>+click for a range. <kbd>Ctrl</kbd>/<kbd>⌘</kbd>+<kbd>A</kbd> selects everything listed, <kbd>Esc</kbd> clears. Then move all to the Trash, recover all, copy their paths or export them to CSV |
-| Switch views | <kbd>Ctrl</kbd>+<kbd>1</kbd> Folders, <kbd>Ctrl</kbd>+<kbd>2</kbd> Largest files, <kbd>Ctrl</kbd>+<kbd>3</kbd> Cleanup, <kbd>Ctrl</kbd>+<kbd>4</kbd> System space (<kbd>⌘</kbd> on macOS) |
+| Switch views | <kbd>Ctrl</kbd>+<kbd>1</kbd> Folders, <kbd>Ctrl</kbd>+<kbd>2</kbd> Largest files, <kbd>Ctrl</kbd>+<kbd>3</kbd> Cleanup, <kbd>Ctrl</kbd>+<kbd>4</kbd> System space, <kbd>Ctrl</kbd>+<kbd>5</kbd> Shred (<kbd>⌘</kbd> on macOS) |
 | Search | <kbd>Ctrl</kbd>+<kbd>F</kbd> (<kbd>⌘</kbd>+<kbd>F</kbd> on macOS); <kbd>Esc</kbd> clears it |
 | Rescan | <kbd>F5</kbd> or **Rescan** |
 | Check for updates | **ℹ** button in the toolbar |

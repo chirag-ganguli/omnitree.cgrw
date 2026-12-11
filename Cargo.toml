@@ -1,6 +1,6 @@
 [package]
 name = "omnitree"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 description = "Ultra-fast open-source $MFT & APFS disk space analyzer"
 license = "GPL-3.0-only"
@@ -29,6 +29,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
     "Win32_Security",
+    "Win32_Security_Cryptography",
 ] }
 
 self-replace = "1.5"
